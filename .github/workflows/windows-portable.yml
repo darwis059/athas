@@ -16,6 +16,7 @@ jobs:
     env:
       ATHAS_IDENTITY: release
       CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
       CARGO_NET_RETRY: "5"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_LTO: "false"
@@ -30,13 +31,13 @@ jobs:
         run: rustup show
 
       - name: Build Athas and its CLI
-        run: cargo build --locked --release -p athas -p cli
+        run: cargo build --locked --release -p athas -p cli --target x86_64-pc-windows-msvc
 
       - name: Stage and validate portable files
         run: |
           $stage = 'portable'
           New-Item -ItemType Directory -Path "$stage/licenses" | Out-Null
-          Copy-Item target/release/athas.exe,target/release/athas-cli.exe,LICENSE -Destination $stage
+          Copy-Item target/x86_64-pc-windows-msvc/release/athas.exe,target/x86_64-pc-windows-msvc/release/athas-cli.exe,LICENSE -Destination $stage
           Copy-Item assets/fonts/inter-license.txt,assets/fonts/jetbrains-mono-license.txt,assets/fonts/symbols-nerd-font-license.txt -Destination "$stage/licenses"
           Copy-Item assets/extensions/pierre/LICENSE "$stage/licenses/Pierre-LICENSE.txt"
           Copy-Item assets/file-icons/LICENSE "$stage/licenses/File-Icons-LICENSE.txt"
