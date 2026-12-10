@@ -86,6 +86,10 @@ pub struct Settings {
     pub tab_size: f64,
     #[serde(rename = "wordWrap")]
     pub word_wrap: bool,
+    /// Where a wrapped line's later rows start: `none` at the left edge, `indent` under the
+    /// line's own indentation, `deep-indent` one level in from it.
+    #[serde(rename = "wrappingIndent")]
+    pub wrapping_indent: String,
     #[serde(rename = "lineNumbers")]
     pub line_numbers: bool,
     #[serde(rename = "renderWhitespace")]
@@ -275,6 +279,9 @@ pub struct Settings {
     pub active_v0_design_system_id: String,
     #[serde(rename = "ollamaBaseUrl")]
     pub ollama_base_url: String,
+    /// The LiteLLM proxy the `litellm` provider talks to.
+    #[serde(rename = "litellmBaseUrl")]
+    pub litellm_base_url: String,
     #[serde(rename = "sidebarWidth")]
     pub sidebar_width: f64,
     #[serde(rename = "sidebarHoverStyle")]
@@ -429,7 +436,9 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            auto_save: false,
+            // As VS Code: off on the desktop, on in the browser, where a closing tab cannot ask
+            // to save.
+            auto_save: cfg!(target_family = "wasm"),
             quick_open_preview: true,
             update_channel: "stable".into(),
             auto_check_for_updates: true,
@@ -439,6 +448,7 @@ impl Default for Settings {
             editor_line_height: 1.4,
             tab_size: 2.0,
             word_wrap: false,
+            wrapping_indent: "none".into(),
             line_numbers: true,
             render_whitespace: "none".into(),
             render_indent_guides: true,
@@ -524,6 +534,7 @@ impl Default for Settings {
             v0_design_systems: Vec::new(),
             active_v0_design_system_id: "".into(),
             ollama_base_url: "http://localhost:11434".into(),
+            litellm_base_url: "http://localhost:4000".into(),
             sidebar_width: 220.0,
             sidebar_hover_style: "fill".into(),
             show_github_pull_requests: true,
@@ -999,6 +1010,16 @@ pub fn get(cx: &App) -> &Settings {
 /// it falls back to the default rather than panicking on a missing global.
 pub fn sidebar_fills_on_hover(cx: &App) -> bool {
     cx.try_global::<SettingsStore>().is_none_or(|store| store.effective.sidebar_hover_style == "fill")
+}
+
+/// `editorCursorStyle` and `editorCursorBlinking` for the caret `ui` draws, read the same
+/// forgiving way as [`sidebar_fills_on_hover`]: a field can be drawn before the store exists.
+pub fn cursor_style(cx: &App) -> &str {
+    cx.try_global::<SettingsStore>().map_or("line", |store| store.effective.editor_cursor_style.as_str())
+}
+
+pub fn cursor_blinks(cx: &App) -> bool {
+    cx.try_global::<SettingsStore>().is_none_or(|store| store.effective.editor_cursor_blinking != "solid")
 }
 
 /// The user's settings as saved, without this session's editor overrides.

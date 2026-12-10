@@ -33,7 +33,7 @@
 //! `ATHAS_SNAPSHOT_SESSIONS=250` (that many sessions in the workspace), `ATHAS_SNAPSHOT_KEYS` (keystrokes typed after
 //! it, separated by spaces), `ATHAS_SNAPSHOT_RUN_ACTION=new` (the New run action dialog), and `ATHAS_SNAPSHOT_AGENT_EDIT=1`, which
 //! logs an agent edit of `ATHAS_SNAPSHOT_FILE` for session `s2` so its review and the editor's
-//! lenses have a hunk. Agent reviews and continuous agents are kept in memory.
+//! lenses have a hunk. Agent reviews are kept in memory.
 
 use std::{rc::Rc, sync::Arc};
 
@@ -111,8 +111,6 @@ fn main() -> Result<()> {
         }
         workbench::init(cx);
         agent_ui::review::Store::init_global(None);
-        let continuous = cx.new(|cx| agent_ui::cloud::ContinuousAgents::new(agent_ui::cloud::continuous::TaskList::load(None), cx));
-        agent_ui::cloud::ContinuousAgents::set_global(continuous, cx);
         if std::env::var_os("ATHAS_SNAPSHOT_ACCOUNT_USAGE").is_some() {
             // What the sessions footer draws for a connected Athas account and GitHub Copilot.
             workbench::agent_usage::set_sample_rows(
@@ -344,7 +342,7 @@ fn main() -> Result<()> {
     }
     // Scenes that float something over the workbench.
     let overlay = args.get(5).cloned().or_else(|| match scene.as_str() {
-        "palette" | "quick-open" | "settings" | "themes" | "keybindings" | "appearance" | "ai-settings" | "notifications" | "run" | "account" | "remote"
+        "palette" | "quick-open" | "settings" | "themes" | "keybindings" | "appearance" | "ai-settings" | "run" | "account" | "remote"
         | "project-picker" | "new-project" | "new-project-details" | "icon-picker" | "close-guard" | "menu-bar" | "folder-picker" | "session-rename"
         | "docker-palette" => Some(scene.clone()),
         _ => None,
@@ -385,11 +383,6 @@ fn main() -> Result<()> {
                         });
                     }
                     "themes" => workbench.select_theme(&workbench::SelectTheme, window, cx),
-                    "notifications" => {
-                        notifications::notify(cx, notifications::NotificationKind::Success, notifications::NotificationCategory::Athas, "Committed 3 files", Some("main · 9f2c1ab".into()), None);
-                        notifications::notify(cx, notifications::NotificationKind::Error, notifications::NotificationCategory::Agent, "Agent stopped", Some("claude-code exited with code 1".into()), None);
-                        window.dispatch_action(Box::new(workbench::ShowNotifications), cx);
-                    }
                     "run" => workbench.show_run_actions(&workbench::ShowRunActions, window, cx),
                     "account" => window.dispatch_action(Box::new(workbench::ToggleAccountMenu), cx),
                     "remote" => workbench.show_remote_connections(window, cx),

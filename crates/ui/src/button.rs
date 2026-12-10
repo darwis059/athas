@@ -91,7 +91,12 @@ pub struct Button {
     align_between: bool,
     medium_weight: bool,
     filled_when_active: bool,
+    solid_icon: bool,
+    icon_size: Option<IconSize>,
+    quiet_hover: bool,
+    tooltip_wait: Option<std::time::Duration>,
     shrink: bool,
+    pill: bool,
     tooltip: Option<SharedString>,
     tooltip_side: crate::TooltipSide,
     shortcut: Option<SharedString>,
@@ -138,7 +143,12 @@ impl Button {
             align_between: false,
             medium_weight: true,
             filled_when_active: false,
+            solid_icon: false,
+            icon_size: None,
+            quiet_hover: false,
+            tooltip_wait: None,
             shrink: false,
+            pill: false,
             tooltip: None,
             tooltip_side: crate::TooltipSide::Top,
             shortcut: None,
@@ -230,6 +240,35 @@ impl Button {
         self
     }
 
+    /// Hover by colour alone: the icon lifts to the full foreground and no fill is painted behind
+    /// it. For navigation that is icons only -- the activity rail -- where a fill under every pass
+    /// of the pointer flickers down the whole column. The active control still fills.
+    pub fn quiet_hover(mut self) -> Self {
+        self.quiet_hover = true;
+        self
+    }
+
+    /// Show the tooltip as soon as gpui allows, with no wait of our own: for a control whose
+    /// tooltip is its only label, so reading the name is what hovering it is for.
+    pub fn tooltip_quick(mut self) -> Self {
+        self.tooltip_wait = Some(std::time::Duration::ZERO);
+        self
+    }
+
+    /// Draw the icon in its solid weight whatever the button's state: the activity rail, where the
+    /// icons are the navigation itself and a hairline outline reads as a toolbar.
+    pub fn solid_icon(mut self) -> Self {
+        self.solid_icon = true;
+        self
+    }
+
+    /// Draws the icon at a size of its own rather than the one the button's size implies: the
+    /// activity rail, where the icon is the whole control and wants the room.
+    pub fn icon_size(mut self, size: IconSize) -> Self {
+        self.icon_size = Some(size);
+        self
+    }
+
     /// Shows the icon's solid variant while active, as the activity rail does.
     pub fn filled_when_active(mut self) -> Self {
         self.filled_when_active = true;
@@ -237,6 +276,15 @@ impl Button {
     }
 
     /// Lets the button narrow with its row, truncating its label.
+    /// Round the button to its own half-height, for a control set inside a capsule-shaped
+    /// surface: the composer's field rounds at `radius_2xl` over `space` of padding, and a
+    /// 24px control inside it is concentric with that corner only when it is a circle. Do not
+    /// reach for this on a control that stands on a flat surface -- there it is `radius_md`.
+    pub fn pill(mut self) -> Self {
+        self.pill = true;
+        self
+    }
+
     pub fn shrinkable(mut self) -> Self {
         self.shrink = true;
         self
@@ -324,6 +372,10 @@ const BUTTON_GROUP: &str = "ui-button";
 
 impl RenderOnce for Button {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // An icon button is known by its tooltip. One with neither has no name to give a screen
+        // reader; the dev bridge lists it by its id.
+        let name = self.label.clone().filter(|label| !label.is_empty()).or_else(|| self.tooltip.clone());
+        let mark = crate::inspect::mark(crate::inspect::Role::Button, || name.clone().unwrap_or_else(|| self.id.to_string().into()));
         let colors = &cx.theme().colors;
         let muted = colors.muted_foreground;
         let shadows = &cx.theme().shadows;
@@ -399,6 +451,10 @@ impl RenderOnce for Button {
             hover_fg = fg;
         }
 
+        if self.quiet_hover && !self.active {
+            hover_bg = bg;
+        }
+
         if self.forced_hover && !self.disabled {
             bg = hover_bg;
             fg = hover_fg;
@@ -406,17 +462,20 @@ impl RenderOnce for Button {
         let icon_color = fg;
         // Icons are `currentColor` in the original: they follow the label on hover.
         let icon_hover = (!self.disabled && hover_fg != fg).then_some(hover_fg);
-        let icon = |name: IconName, filled: bool| {
-            let icon = Icon::new(name).size(spec.icon).color(icon_color).filled(filled);
+        let icon_size = self.icon_size.unwrap_or(spec.icon);
+        let icon = move |name: IconName, filled: bool| {
+            let icon = Icon::new(name).size(icon_size).color(icon_color).filled(filled);
             match icon_hover {
                 Some(color) => icon.group_hover_color(BUTTON_GROUP, color),
                 None => icon,
             }
         };
-        let filled = self.filled_when_active && self.active;
+        let filled = self.solid_icon || (self.filled_when_active && self.active);
 
         let mut button = div()
             .id(self.id.clone())
+            .role(gpui::Role::Button)
+            .when_some(name, |this, name| this.aria_label(name))
             .group(BUTTON_GROUP)
             .flex()
             .when(!self.shrink, |this| this.flex_none())
@@ -436,7 +495,10 @@ impl RenderOnce for Button {
             // to key off the fill -- quiet buttons took the row's corner, filled ones were pills --
             // which put a capsule over a list wherever a filled button led one, the very thing the
             // rule was written to avoid. A button is a control; `radius_md` is what a control is.
-            .rounded(metrics::radius_md())
+            // `pill` is the one exception, and it is asked for by name, never inferred from the
+            // fill: a control set *inside* a capsule field rounds with the capsule it sits in.
+            .when(!self.pill, |this| this.rounded(metrics::radius_md()))
+            .when(self.pill, |this| this.rounded_full())
             .when_some(shadow, |this, shadow| this.shadow(shadow))
             .when(self.icon_only, |this| this.w(px(spec.height)))
             .when(!self.icon_only, |this| this.px(px(spec.padding)))
@@ -450,7 +512,7 @@ impl RenderOnce for Button {
         }
 
         if let Some(path) = self.icon_path {
-            let icon = Icon::from_path(path).size(spec.icon).color(icon_color);
+            let icon = Icon::from_path(path).size(icon_size).color(icon_color);
             button = button.child(match icon_hover {
                 Some(color) => icon.group_hover_color(BUTTON_GROUP, color),
                 None => icon,
@@ -482,9 +544,16 @@ impl RenderOnce for Button {
         if let Some(tooltip) = self.tooltip {
             let shortcut = self.shortcut;
             let side = self.tooltip_side;
-            button = button.relative().anchored_tooltip(move || Tooltip::new(tooltip.clone()).shortcut(shortcut.clone()).side(side));
+            let wait = self.tooltip_wait;
+            button = button.relative().anchored_tooltip(move || {
+                let built = Tooltip::new(tooltip.clone()).shortcut(shortcut.clone()).side(side);
+                match wait {
+                    Some(wait) => built.wait(wait),
+                    None => built,
+                }
+            });
         }
 
-        button
+        button.children(mark)
     }
 }

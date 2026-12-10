@@ -142,6 +142,89 @@ impl Workbench {
         row
     }
 
+    /// The trailing end of the title row, before the window controls: an update on offer (a
+    /// labelled button whose menu installs it, reads its notes or puts it off), its progress, or
+    /// the What's New notes of an update not read yet. It sits here rather than on the activity
+    /// rail because an icon alone down the side never said what it was offering.
+    pub(crate) fn render_title_trailing(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        // The title row moves the window on a press; the control keeps its own.
+        let keep_press = || crate::over_drag_region(div().on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()));
+        let control = self.render_update_control(cx)?;
+        let trailing_end = self.title_trailing_end.clone();
+        Some(
+            keep_press()
+                .flex()
+                .items_center()
+                .pr(metrics::chrome_gap())
+                .child(control)
+                .child(canvas(move |bounds, _, _| trailing_end.set(bounds_right(bounds)), |_, _, _, _| {}).size_0()),
+        )
+    }
+
+    /// `AppUpdateControl`, as the title row draws it.
+    fn render_update_control(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let status = workbench_api::update_status(cx);
+        let busy = status.downloading || status.installing;
+        if let Some(version) = status.available.clone().filter(|_| !status.checking || busy) {
+            let tooltip = match (&status.error, status.downloading, status.installing) {
+                (Some(error), _, _) => error.clone(),
+                (None, true, _) => format!("Updating Athas {}%", status.progress.unwrap_or(0)),
+                (None, false, true) => "Installing update...".to_string(),
+                _ => format!("Update available: {version}"),
+            };
+            if busy {
+                return Some(
+                    div()
+                        .id("update-progress")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(metrics::chrome_hit_target())
+                        .px(metrics::space())
+                        .child(ui::Spinner::new("update-spinner").label(if status.downloading { "Downloading" } else { "Installing" }).compact())
+                        .anchored_tooltip(move || ui::Tooltip::new(tooltip.clone()).side(ui::TooltipSide::Bottom))
+                        .into_any_element(),
+                );
+            }
+            let verb = if status.download_only { "Download" } else { "Install" };
+            return Some(
+                Button::new("app-update", "Update available")
+                    .size(ButtonSize::Medium)
+                    .leading_icon(IconName::Download)
+                    .variant(ui::ButtonVariant::Accent)
+                    .tooltip(tooltip)
+                    .tooltip_side(ui::TooltipSide::Bottom)
+                    .tooltip_quick()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let item = |label: String, icon: IconName, command: &'static str| -> ui::MenuEntry {
+                            ui::MenuItem::new(label).icon(icon).on_select(move |window, cx| crate::activity_bar::run_command(command, window, cx)).into()
+                        };
+                        let entries = vec![
+                            item(format!("{verb} Athas {version}"), IconName::Download, "app.downloadUpdate"),
+                            item("View release notes".into(), IconName::FileText, "app.viewReleaseNotes"),
+                            item("Download later".into(), IconName::Clock, "app.downloadUpdateLater"),
+                        ];
+                        let position = point(this.title_trailing_end.get(), metrics::pane_header() - px(4.));
+                        this.show_menu("app-update", entries, position, Anchor::TopRight, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        // The one time after an update lands: the notes of this version, until they are read.
+        let unread = *self.whats_new_unread.get_or_insert_with(|| onboarding::whats_new::WhatsNewStore::default_location().is_unread(env!("CARGO_PKG_VERSION")));
+        unread.then(|| {
+            Button::new("whats-new", "What's New")
+                .size(ButtonSize::Medium)
+                .leading_icon(IconName::FileText)
+                .variant(ui::ButtonVariant::Chrome)
+                .tooltip("What's new in Athas")
+                .tooltip_side(ui::TooltipSide::Bottom)
+                .tooltip_quick()
+                .on_click(|_, window, cx| crate::activity_bar::run_command("help.showWhatsNew", window, cx))
+                .into_any_element()
+        })
+    }
+
     /// Minimise, maximise and close for Windows and Linux, where Athas draws its own title bar
     /// (`window-controls.tsx`): each names itself and its shortcut in a tooltip, and maximise
     /// turns into Restore while the window fills the screen.
@@ -161,7 +244,7 @@ impl Workbench {
                 .items_center()
                 .justify_center()
                 .w(px(36.))
-                .h(metrics::rail_control())
+                .h(metrics::chrome_hit_target())
                 .rounded(metrics::radius_md())
                 .window_control_area(area)
                 // The title row under them moves the window on a press; the control keeps it.
@@ -218,43 +301,48 @@ impl Workbench {
             )
     }
 
-    /// Edges and corners that resize a window drawing its own frame (`window-resize-border.tsx`);
-    /// only Linux leaves that to the app.
     pub(crate) fn render_resize_border(&self, window: &Window) -> Option<impl IntoElement> {
-        if self.platform != Platform::Linux || !matches!(window.window_decorations(), gpui::Decorations::Client { .. }) {
-            return None;
-        }
-        const EDGE: f32 = 8.;
-        const CORNER: f32 = 16.;
-        let zone = |id: &'static str, edge: ResizeEdge| {
-            let base = div().id(id).absolute().occlude();
-            let base = match edge {
-                ResizeEdge::TopLeft => base.top_0().left_0().size(px(CORNER)).cursor_nwse_resize(),
-                ResizeEdge::TopRight => base.top_0().right_0().size(px(CORNER)).cursor_nesw_resize(),
-                ResizeEdge::BottomLeft => base.bottom_0().left_0().size(px(CORNER)).cursor_nesw_resize(),
-                ResizeEdge::BottomRight => base.bottom_0().right_0().size(px(CORNER)).cursor_nwse_resize(),
-                ResizeEdge::Top => base.top_0().left(px(CORNER)).right(px(CORNER)).h(px(EDGE)).cursor_ns_resize(),
-                ResizeEdge::Bottom => base.bottom_0().left(px(CORNER)).right(px(CORNER)).h(px(EDGE)).cursor_ns_resize(),
-                ResizeEdge::Left => base.left_0().top(px(CORNER)).bottom(px(CORNER)).w(px(EDGE)).cursor_ew_resize(),
-                ResizeEdge::Right => base.right_0().top(px(CORNER)).bottom(px(CORNER)).w(px(EDGE)).cursor_ew_resize(),
-            };
-            base.on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
-                cx.stop_propagation();
-                window.start_window_resize(edge);
-            })
-        };
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .child(zone("resize-nw", ResizeEdge::TopLeft))
-                .child(zone("resize-ne", ResizeEdge::TopRight))
-                .child(zone("resize-sw", ResizeEdge::BottomLeft))
-                .child(zone("resize-se", ResizeEdge::BottomRight))
-                .child(zone("resize-n", ResizeEdge::Top))
-                .child(zone("resize-s", ResizeEdge::Bottom))
-                .child(zone("resize-w", ResizeEdge::Left))
-                .child(zone("resize-e", ResizeEdge::Right)),
-        )
+        resize_border(self.platform, window)
     }
+}
+
+/// Edges and corners that resize a window drawing its own frame (`window-resize-border.tsx`);
+/// only Linux leaves that to the app. Every window asks for client-side decorations
+/// (`platform::windows`), so every window draws these.
+pub(crate) fn resize_border(platform: Platform, window: &Window) -> Option<impl IntoElement + use<>> {
+    if platform != Platform::Linux || !matches!(window.window_decorations(), gpui::Decorations::Client { .. }) {
+        return None;
+    }
+    const EDGE: f32 = 8.;
+    const CORNER: f32 = 16.;
+    let zone = |id: &'static str, edge: ResizeEdge| {
+        let base = div().id(id).absolute().occlude();
+        let base = match edge {
+            ResizeEdge::TopLeft => base.top_0().left_0().size(px(CORNER)).cursor_nwse_resize(),
+            ResizeEdge::TopRight => base.top_0().right_0().size(px(CORNER)).cursor_nesw_resize(),
+            ResizeEdge::BottomLeft => base.bottom_0().left_0().size(px(CORNER)).cursor_nesw_resize(),
+            ResizeEdge::BottomRight => base.bottom_0().right_0().size(px(CORNER)).cursor_nwse_resize(),
+            ResizeEdge::Top => base.top_0().left(px(CORNER)).right(px(CORNER)).h(px(EDGE)).cursor_ns_resize(),
+            ResizeEdge::Bottom => base.bottom_0().left(px(CORNER)).right(px(CORNER)).h(px(EDGE)).cursor_ns_resize(),
+            ResizeEdge::Left => base.left_0().top(px(CORNER)).bottom(px(CORNER)).w(px(EDGE)).cursor_ew_resize(),
+            ResizeEdge::Right => base.right_0().top(px(CORNER)).bottom(px(CORNER)).w(px(EDGE)).cursor_ew_resize(),
+        };
+        base.on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            window.start_window_resize(edge);
+        })
+    };
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .child(zone("resize-nw", ResizeEdge::TopLeft))
+            .child(zone("resize-ne", ResizeEdge::TopRight))
+            .child(zone("resize-sw", ResizeEdge::BottomLeft))
+            .child(zone("resize-se", ResizeEdge::BottomRight))
+            .child(zone("resize-n", ResizeEdge::Top))
+            .child(zone("resize-s", ResizeEdge::Bottom))
+            .child(zone("resize-w", ResizeEdge::Left))
+            .child(zone("resize-e", ResizeEdge::Right)),
+    )
 }

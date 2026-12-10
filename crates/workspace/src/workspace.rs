@@ -111,7 +111,6 @@ pub enum SidebarView {
     #[serde(rename = "github-prs")]
     GitHub,
     Settings,
-    Notifications,
 }
 
 impl SidebarView {
@@ -124,7 +123,6 @@ impl SidebarView {
             SidebarView::Git => "Source Control",
             SidebarView::GitHub => "GitHub",
             SidebarView::Settings => "Settings",
-            SidebarView::Notifications => "Inbox",
         }
     }
 }
@@ -673,8 +671,9 @@ impl Panes {
 pub struct Layout {
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
-    /// The Inbox beside the sidebar, while open.
-    pub inbox_width: f32,
+    /// The secondary column beside the sidebar, while a list is open in it.
+    #[serde(alias = "inbox_width")]
+    pub secondary_width: f32,
     pub sidebar_view: SidebarView,
     pub dock_hidden: bool,
     pub dock_width: f32,
@@ -728,7 +727,7 @@ impl Default for Layout {
         Self {
             sidebar_visible: true,
             sidebar_width: 220.,
-            inbox_width: 320.,
+            secondary_width: 320.,
             sidebar_view: SidebarView::Agents,
             dock_hidden: false,
             dock_width: 420.,
@@ -1866,6 +1865,20 @@ impl WorkspaceState {
     /// Closes a tool's tabs wherever they are open.
     pub fn close_resource(&mut self, kind: &str, id: &str) {
         let matches = |tab: &TabItem| matches!(tab, TabItem::Resource { kind: k, id: i, .. } if k == kind && i == id);
+        for panes in self.every_panes_mut() {
+            for set in panes.groups.iter_mut().map(|group| &mut group.tabs) {
+                while let Some(index) = set.tabs.iter().position(matches) {
+                    set.close(index);
+                }
+            }
+            panes.prune_empty();
+        }
+    }
+
+    /// Closes every tab of a tool's kind, whatever its id: for a tool that no longer exists, so
+    /// a saved workspace does not keep a tab that draws nothing.
+    pub fn close_resource_kind(&mut self, kind: &str) {
+        let matches = |tab: &TabItem| matches!(tab, TabItem::Resource { kind: k, .. } if k == kind);
         for panes in self.every_panes_mut() {
             for set in panes.groups.iter_mut().map(|group| &mut group.tabs) {
                 while let Some(index) = set.tabs.iter().position(matches) {

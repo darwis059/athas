@@ -171,7 +171,7 @@ pub fn summarize_live<'a>(calls: impl IntoIterator<Item = &'a ToolCall>, streami
     summary
 }
 
-fn plural(count: usize, one: &str) -> String {
+pub(crate) fn plural(count: usize, one: &str) -> String {
     format!("{count} {one}{}", if count == 1 { "" } else { "s" })
 }
 
@@ -227,6 +227,12 @@ impl SessionView {
     /// The group starting at `index`, when it is open: its steps in order.
     pub(crate) fn open_run_at(&self, index: usize) -> Option<Range<usize>> {
         run_at(&self.transcript.entries, index).filter(|run| run.start == index && self.group_open(run))
+    }
+
+    /// The run a group header stands for, open or not: the steps are still drawn while the box
+    /// is folding away.
+    pub(crate) fn run_for_header(&self, index: usize) -> Option<Range<usize>> {
+        run_at(&self.transcript.entries, index).filter(|run| run.start == index)
     }
 
     fn group_open(&self, run: &Range<usize>) -> bool {

@@ -85,6 +85,9 @@ pub(crate) struct RowHit {
     /// Buffer byte (relative to `start`) to display byte, when the row has tabs.
     pub tab_map: Option<Vec<usize>>,
     pub top: Pixels,
+    /// How far in the row starts: 0 for a line's first row, and `wrappingIndent` for the rows a
+    /// soft wrap put after it. Every x this row reports already has it in.
+    pub indent: Pixels,
 }
 
 impl RowHit {
@@ -107,15 +110,17 @@ impl RowHit {
         let relative = offset.saturating_sub(self.start);
         let shaped_len = self.shaped.len();
         let display = self.display_index(relative.min(self.len));
-        if display <= shaped_len {
+        let x = if display <= shaped_len {
             self.shaped.x_for_index(display)
         } else {
             self.shaped.width + char_width * (display - shaped_len) as f32
-        }
+        };
+        self.indent + x
     }
 
     pub fn offset_for_x(&self, x: Pixels) -> usize {
-        let display = self.shaped.closest_index_for_x(x.max(px(0.)));
+        // The row's own x: a wrapped row is drawn in from the left edge.
+        let display = self.shaped.closest_index_for_x((x - self.indent).max(px(0.)));
         let mut relative = self.buffer_index(display).min(self.len);
         // The end of a wrapped row is drawn at the start of the next row.
         if !self.last_in_line && relative >= self.len && self.len > 0 {
@@ -154,6 +159,8 @@ pub(crate) struct HitLayout {
     pub viewport_rows: usize,
     pub rows: Vec<RowHit>,
     pub scrollbar: Option<ScrollbarLayout>,
+    /// The sideways bar, drawn only while word wrap is off and a line runs past the box.
+    pub h_scrollbar: Option<ScrollbarLayout>,
     pub max_scroll: Point<Pixels>,
 }
 
@@ -224,10 +231,13 @@ pub struct PaintState {
     gutter_paths: Vec<(Vec<Point<Pixels>>, Hsla)>,
     scrollbar: Vec<PaintQuad>,
     scrollbar_layout: Option<ScrollbarLayout>,
+    h_scrollbar_layout: Option<ScrollbarLayout>,
+    h_scrollbar_hitbox: Option<Hitbox>,
     minimap: Vec<PaintQuad>,
     minimap_hitbox: Option<Hitbox>,
     sticky: Option<StickyPaint>,
-    /// The go-to-definition modifier is held over a word.
+    /// A pointing hand over the text: the go-to-definition modifier held over a word, or a lens
+    /// under the mouse.
     link: bool,
     /// Where the references peek goes, and its content once laid out.
     peek_bounds: Option<Bounds<Pixels>>,
@@ -314,6 +324,9 @@ impl Element for EditorElement {
         window.handle_input(&focus_handle, ElementInputHandler::new(state.text_bounds, self.editor.clone()), cx);
         window.set_cursor_style(if state.link { CursorStyle::PointingHand } else { CursorStyle::IBeam }, &state.text_hitbox);
         window.set_cursor_style(CursorStyle::Arrow, &state.gutter_hitbox);
+        if let Some(hitbox) = &state.h_scrollbar_hitbox {
+            window.set_cursor_style(CursorStyle::Arrow, hitbox);
+        }
         if let Some(hitbox) = &state.scrollbar_hitbox {
             window.set_cursor_style(CursorStyle::Arrow, hitbox);
         }
@@ -385,12 +398,20 @@ impl Element for EditorElement {
         if let Some(hitbox) = &state.minimap_hitbox {
             window.set_cursor_style(CursorStyle::Arrow, hitbox);
         }
-        self.register_mouse(bounds, &state.text_hitbox, &state.gutter_hitbox, state.scrollbar_layout, window);
+        self.register_mouse(bounds, &state.text_hitbox, &state.gutter_hitbox, state.scrollbar_layout, state.h_scrollbar_layout, window);
     }
 }
 
 impl EditorElement {
-    fn register_mouse(&self, bounds: Bounds<Pixels>, text: &Hitbox, gutter: &Hitbox, scrollbar: Option<ScrollbarLayout>, window: &mut Window) {
+    fn register_mouse(
+        &self,
+        bounds: Bounds<Pixels>,
+        text: &Hitbox,
+        gutter: &Hitbox,
+        scrollbar: Option<ScrollbarLayout>,
+        h_scrollbar: Option<ScrollbarLayout>,
+        window: &mut Window,
+    ) {
         window.on_mouse_event({
             let editor = self.editor.clone();
             let text = text.clone();
@@ -421,6 +442,11 @@ impl EditorElement {
                     && scrollbar.track.contains(&event.position)
                 {
                     editor.update(cx, |editor, cx| editor.scrollbar_down(event.position, scrollbar, cx));
+                    cx.stop_propagation();
+                } else if let Some(h_scrollbar) = h_scrollbar
+                    && h_scrollbar.track.contains(&event.position)
+                {
+                    editor.update(cx, |editor, cx| editor.h_scrollbar_down(event.position, h_scrollbar, cx));
                     cx.stop_propagation();
                 } else if lightbulb {
                     editor.update(cx, |editor, cx| editor.open_lightbulb(window, cx));
@@ -632,6 +658,8 @@ struct RowPlan {
     last_in_line: bool,
     start: usize,
     text: String,
+    /// The line's wrapping indent in columns; it applies to every row but the first.
+    indent: usize,
 }
 
 impl Editor {
@@ -773,6 +801,7 @@ impl Editor {
                 let text = buffer.line(line);
                 let line_start = buffer.line_start(line);
                 let segments = map.line_segments(&text);
+                let line_indent = map.wrapping_indent(&text);
                 for (index, segment) in segments.iter().enumerate() {
                     if row >= last_row {
                         break 'lines;
@@ -795,6 +824,7 @@ impl Editor {
                         last_in_line: index + 1 == segments.len(),
                         start: line_start + segment.start,
                         text: text[segment.start..end].to_string(),
+                        indent: line_indent,
                     });
                     row += 1;
                 }
@@ -983,6 +1013,7 @@ impl Editor {
                 shaped,
                 tab_map,
                 top: text_bounds.top() + line_height * plan.row as f32 - self.scroll.y,
+                indent: if plan.first_in_line { px(0.) } else { char_width * plan.indent as f32 },
             });
         }
         // Soft-wrapped rows end where the next one starts, not at the cut.
@@ -1013,7 +1044,7 @@ impl Editor {
         }
         self.scroll.x = self.scroll.x.clamp(px(0.), max_scroll_x.max(self.scroll.x.min(px(0.))));
         let origin = point(text_bounds.left() - self.scroll.x, text_bounds.top() - self.scroll.y);
-        let row_origin = |row: &RowHit| point(origin.x, row.top);
+        let row_origin = |row: &RowHit| point(origin.x + row.indent, row.top);
 
         let mut hint_dots: Vec<PaintQuad> = Vec::new();
         let dot = px(2.);
@@ -1092,7 +1123,7 @@ impl Editor {
                 if !plan.last_in_line || !self.folds.is_folded(plan.line) {
                     continue;
                 }
-                let left = origin.x + row.shaped.width + char_width;
+                let left = origin.x + row.indent + row.shaped.width + char_width;
                 let pill = Bounds::new(point(left, row.top + px(2.)), size(char_width * 3., line_height - px(4.)));
                 underlays.push(fill(pill, colors.field).corner_radii(px(3.)).border_widths(px(1.)).border_color(colors.border));
                 placeholder_glyphs.push((dots.clone(), point(pill.left() + (pill.size.width - dots.width) / 2., row.top)));
@@ -1121,6 +1152,25 @@ impl Editor {
                 if lines.contains(&plan.line) {
                     underlays.push(fill(Bounds::new(point(text_bounds.left(), row.top), size(text_bounds.size.width, line_height)), colors.git_added.opacity(0.12)));
                 }
+            }
+        }
+        for block in &self.conflicts.blocks {
+            for (row, plan) in rows.iter().zip(&plans) {
+                let line = plan.line;
+                let tint = if line == block.start {
+                    colors.git_added.opacity(0.32)
+                } else if block.current().contains(&line) {
+                    colors.git_added.opacity(0.12)
+                } else if line == block.end {
+                    colors.info.opacity(0.32)
+                } else if block.incoming().contains(&line) {
+                    colors.info.opacity(0.12)
+                } else if block.markers().any(|marker| marker == line) || block.base_lines().is_some_and(|base| base.contains(&line)) {
+                    colors.muted_foreground.opacity(0.1)
+                } else {
+                    continue;
+                };
+                underlays.push(fill(Bounds::new(point(text_bounds.left(), row.top), size(text_bounds.size.width, line_height)), tint));
             }
         }
 
@@ -1502,7 +1552,7 @@ impl Editor {
                 }],
                 None,
             );
-            let at = point(origin.x + row.shaped.width + char_width * 4., row.top);
+            let at = point(origin.x + row.indent + row.shaped.width + char_width * 4., row.top);
             blame_hit = Some((Bounds::new(at, size(shaped.width, line_height)), relative_from));
             glyphs.push((shaped, at));
         }
@@ -1708,9 +1758,29 @@ impl Editor {
             scrollbar_layout = Some(ScrollbarLayout { track, thumb });
         }
 
+        // The sideways bar. With word wrap on there is nothing to scroll to, so it is not drawn;
+        // with it off a long line runs past the box and nothing else says so.
+        let mut h_scrollbar_layout = None;
+        if max_scroll_x > px(0.) {
+            let thumb_height = scrollbar_width() - px(4.);
+            let thumb_radius = thumb_height / 2.;
+            // It stops short of the vertical bar, so the two never meet in the corner.
+            let gap = if scrollbar_layout.is_some() { scrollbar_width() } else { ui::metrics::island_radius() - thumb_radius };
+            let track_width = (text_bounds.size.width - gap).max(px(0.));
+            let track = Bounds::new(point(text_bounds.left(), bounds.bottom() - scrollbar_width()), size(track_width, scrollbar_width()));
+            let content_width = text_bounds.size.width + max_scroll_x;
+            let thumb_width = (track_width * (text_bounds.size.width / content_width)).max(px(24.)).min(track_width);
+            let thumb_left = track.left() + (track_width - thumb_width) * (self.scroll.x / max_scroll_x);
+            let dragging = matches!(self.drag, Some(Drag::HorizontalScrollbar { .. }));
+            let thumb = Bounds::new(point(thumb_left, track.bottom() - thumb_height), size(thumb_width, thumb_height));
+            scrollbar.push(fill(thumb, colors.foreground.opacity(if dragging { 0.28 } else { 0.14 })).corner_radii(thumb_radius));
+            h_scrollbar_layout = Some(ScrollbarLayout { track, thumb });
+        }
+
         let text_hitbox = window.insert_hitbox(text_bounds, HitboxBehavior::Normal);
         let gutter_hitbox = window.insert_hitbox(gutter_bounds, HitboxBehavior::Normal);
         let scrollbar_hitbox = scrollbar_layout.map(|layout| window.insert_hitbox(layout.track, HitboxBehavior::Normal));
+        let h_scrollbar_hitbox = h_scrollbar_layout.map(|layout| window.insert_hitbox(layout.track, HitboxBehavior::Normal));
         let minimap_hitbox = minimap_layout.map(|layout| window.insert_hitbox(layout.bounds, HitboxBehavior::Normal));
 
         self.layout = Some(HitLayout {
@@ -1729,6 +1799,7 @@ impl Editor {
             viewport_rows,
             rows,
             scrollbar: scrollbar_layout,
+            h_scrollbar: h_scrollbar_layout,
             max_scroll: point(max_scroll_x, max_scroll_y),
         });
 
@@ -1753,10 +1824,12 @@ impl Editor {
             gutter_paths,
             scrollbar,
             scrollbar_layout,
+            h_scrollbar_layout,
+            h_scrollbar_hitbox,
             minimap,
             minimap_hitbox,
             sticky,
-            link: self.lsp.link.is_some(),
+            link: self.lsp.link.is_some() || self.code_lens.hovered.is_some(),
             peek_bounds,
             peek: None,
             font: frame.font.clone(),

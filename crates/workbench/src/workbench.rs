@@ -8,6 +8,7 @@ pub(crate) mod secondary;
 pub mod agent_usage;
 mod centre;
 mod centre_views;
+mod project_hub;
 mod claude_ide_hooks;
 #[cfg(not(target_family = "wasm"))]
 mod collaboration_hooks;
@@ -63,11 +64,10 @@ use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc};
 use file_tree::{FileTree, FileTreeEvent};
 use git_panel::{GitPanel, GitPanelEvent};
 use ui::scale::px;
-use ui::OpenOutbound;
 use gpui::{
     Anchor, AnyView, App, Bounds, ClipboardItem, Context, DismissEvent, Entity, EventEmitter,
     FocusHandle, Focusable, MouseButton, MouseMoveEvent, PathPromptOptions, Pixels,
-    Point, SharedString, Subscription, Window, WindowAppearance, actions, div, point, prelude::*,
+    Point, SharedString, Subscription, Window, WindowAppearance, actions, div, prelude::*,
 };
 use terminal_view::{TerminalPanel, TerminalPanelEvent};
 use theme::{ActiveTheme, Appearance};
@@ -108,7 +108,6 @@ actions!(
         OpenChangelog,
         ReportBug,
         RequestFeature,
-        ShowNotifications,
         ClearNotifications,
         ShowRunActions,
         ReopenClosedTab,
@@ -131,8 +130,6 @@ actions!(
         SendFeedback,
         ToggleAccountMenu,
         ShowSkills,
-        ShowCloudAgents,
-        NewCloudSession,
         Quit,
         ShowProjectPicker,
         NewProject,
@@ -231,7 +228,6 @@ const COMMANDS: fn(&mut App) = |cx| {
     keymap::register(cx, "docker.open", OpenDocker);
     keymap::register(cx, "window.quit", Quit);
     detached::register(cx);
-    keymap::register(cx, "workbench.showNotifications", ShowNotifications);
     keymap::register(cx, "run.showActions", ShowRunActions);
     keymap::register(cx, "notifications.clear", ClearNotifications);
     keymap::register(cx, "help.documentation", OpenDocs);
@@ -239,8 +235,6 @@ const COMMANDS: fn(&mut App) = |cx| {
     keymap::register(cx, "help.reportBug", ReportBug);
     keymap::register(cx, "ai.reviewPendingAgentChanges", agent_ui::review::ReviewAgentChanges);
     keymap::register(cx, "ai.openSkills", ShowSkills);
-    keymap::register(cx, "ai.openCloudAgents", NewCloudSession);
-    keymap::register(cx, "ai.openContinuousAgents", ShowCloudAgents);
     keymap::register(cx, "editor.inlineEdit", editor::InlineEdit);
 };
 
@@ -311,6 +305,7 @@ pub fn init(cx: &mut App) {
     file_tree::on_watched_changes(cx, |root, changes, cx| {
         palette::index_files_changed(root, &changes.paths, changes.rescan, cx);
         search_panel::index_files_changed(root, &changes.paths, changes.rescan, cx);
+        workbench_api::touch_repository(root, cx);
     });
     cx.on_action(|_: &Quit, cx| cx.quit());
     menus::init(cx);
@@ -364,8 +359,17 @@ pub fn apply_theme(appearance: Appearance, cx: &mut App) {
 pub fn sync_glass(cx: &mut App) -> bool {
     let requested = cx.try_global::<settings::SettingsStore>().is_some_and(|_| settings::get(cx).window_transparency);
     let platform = matches!(Platform::current(), Platform::Mac | Platform::Windows);
-    let on = requested && platform && !theme::accessibility(cx).reduce_transparency;
+    // A launch that follows one which never quit opens opaque, whatever the setting says: a
+    // blurred window is drawn through the compositor, and that is what the crash reports from
+    // older integrated graphics name (#854). The setting is left alone, so the next clean start
+    // has glass back.
+    let on = requested && platform && !theme::accessibility(cx).reduce_transparency && !glass_withheld();
     theme::set_glass(cx, on)
+}
+
+/// Whether glass is being held back after a launch that did not finish.
+pub fn glass_withheld() -> bool {
+    paths::safe_start::recovering()
 }
 
 /// The window's material: the desktop blurred through it with glass on, else opaque.
@@ -426,13 +430,15 @@ impl Platform {
 
 /// How long the workspace state waits for the changes to stop before it is written.
 const SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
-const INBOX_MIN_WIDTH: f32 = 260.;
-const INBOX_MAX_WIDTH: f32 = 560.;
+/// How wide the secondary column opens beside the sidebar.
+const SECONDARY_WIDTH: f32 = 320.;
+const SECONDARY_MIN_WIDTH: f32 = 260.;
+const SECONDARY_MAX_WIDTH: f32 = 560.;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Drag {
     Sidebar { start_x: Pixels, start_width: f32 },
-    Inbox { start_x: Pixels, start_width: f32 },
+    Secondary { start_x: Pixels, start_width: f32 },
     BottomPane { start_y: Pixels, start_height: f32 },
     Split { split: u64, horizontal: bool, start: Pixels, start_ratio: f32 },
 }
@@ -444,7 +450,7 @@ pub struct Workbench {
     /// Held by the sidebar while it, or a view in it, has focus: its active row then reads
     /// `selected-emphasized` (`group-focus-within/sidebar-panel`).
     pub(crate) sidebar_focus: FocusHandle,
-    /// Where the keyboard was before an overlay (a modal, the account menu, the Inbox) took it,
+    /// Where the keyboard was before an overlay (a modal, the account menu) took it,
     /// so closing the overlay hands it back there instead of to the workbench itself.
     focus_before_overlay: Option<FocusHandle>,
     /// Puts the keyboard back in a surface when the view holding it stops being drawn.
@@ -455,11 +461,15 @@ pub struct Workbench {
     should_move_window: bool,
     /// Whether the sidebar floats over the centre (narrow windows).
     sidebar_overlay_open: bool,
-    /// The project overview lists every session, not only the newest few.
-    pub(crate) dashboard_all_sessions: bool,
     /// Where the floating title controls end, so a header under them makes room.
     title_leading_end: Rc<Cell<Pixels>>,
+    /// Where the title row's update control ends, so its menu hangs from that edge.
+    title_trailing_end: Rc<Cell<Pixels>>,
     centre_maximized: bool,
+    /// The sidebar's and the bottom pane's openness while they slide, 0 shut to 1 open. Toggling
+    /// one flips the layout flag; these carry the pane there over a few frames.
+    sidebar_motion: ui::Transition,
+    bottom_motion: ui::Transition,
     /// Switch between the light and dark theme with the system.
     pub follow_system_appearance: bool,
     file_tree: Option<(Entity<FileTree>, Subscription)>,
@@ -530,18 +540,20 @@ pub struct Workbench {
     /// Outside sessions to take over once their view exists: the agent's session id and when the
     /// agent last touched it (Unix ms, 0 when unknown).
     pub(crate) pending_imports: std::collections::HashMap<String, (String, u64)>,
+    /// The session whose composer takes the keyboard once its view is in front: a session opened
+    /// from anywhere but its own tab (the sidebar, a menu, Cmd-N). A view built for the group in
+    /// front is focused as it is made, but a session that already has one -- an unused session
+    /// started again, or one opened a second time -- is not.
+    pub(crate) pending_session_focus: Option<SessionId>,
     account_menu: Option<(Entity<account::AccountMenu>, Vec<Subscription>)>,
     /// Where and when a press outside closed the account menu: the press on its trigger closes it
     /// first, and the click after it must not open it again.
     account_menu_pressed: Option<(Point<Pixels>, web_time::Instant)>,
-    /// The Inbox beside the sidebar, while it is open (the bell in the activity bar).
     /// The one secondary column beside the sidebar: one of the lists the sidebar's footer opens.
     /// One slot, so opening one puts the last away.
     pub(crate) secondary: Option<crate::secondary::Secondary>,
     /// Where the secondary column's list has scrolled, so its clipped edge can fade.
     pub(crate) secondary_scroll: gpui::ScrollHandle,
-    /// The Inbox, which the bell shows in the sidebar itself.
-    pub(crate) inbox: Option<(Entity<notifications::InboxPanel>, Subscription)>,
     /// What the next team session tab opens to do: a review or a hand-off.
     pending_team_send: Option<collaboration::SendTo>,
     /// The agent History shows when it opens next (AI: Import Agent Session).
@@ -550,8 +562,6 @@ pub struct Workbench {
     /// pane, or the command a new one runs.
     pending_terminals: HashMap<String, centre_views::PendingTerminal>,
     next_terminal_tab: u64,
-    /// The project folders continuous agents were last told are open.
-    continuous_projects: Vec<PathBuf>,
     /// A close or quit waiting on answers about agents and unsaved files.
     close_guard: close_guard::CloseGuard,
     /// Tabs (or a project) waiting to close until their unsaved files are answered for.
@@ -562,6 +572,8 @@ pub struct Workbench {
     /// What the window last told the OS: unsaved changes, and the file in front.
     document_state: Option<(bool, Option<PathBuf>)>,
     window_tabs_preview: Option<Vec<WindowTab>>,
+    /// The window tab strip's scroll, so its ends fade the way the centre's strip does.
+    pub(crate) window_tab_scroll: gpui::ScrollHandle,
     /// Each tab strip's scroll, and the tab it last brought into view.
     tab_scrolls: std::cell::RefCell<std::collections::HashMap<u64, (gpui::ScrollHandle, Option<usize>)>>,
     /// The editor group that fills the centre on its own (`togglePaneFullscreen`).
@@ -573,8 +585,13 @@ pub struct Workbench {
     jump_list: navigation::JumpList,
     /// Help > Onboarding asked for the welcome over the centre, tabs or not.
     onboarding_reopened: bool,
-    /// Reads the git status the Files tool colors its rows with.
-    tree_git_status: Option<(PathBuf, gpui::Task<()>)>,
+    /// A tab has come to the front, so the centre is wanted for it. Settings, which fills the
+    /// centre while its sidebar is up, hands it back on the next frame.
+    settings_yield_centre: bool,
+    /// The git status the Files tool colors its rows with: the project's repository's shared
+    /// store, once found.
+    /// The services of the project in front (its file watcher), whichever tools are open.
+    project_hub: Option<project_hub::ProjectHub>,
     /// The session whose sidebar row is being renamed, and its field.
     pub(crate) session_rename: Option<(SessionId, Entity<ui::TextInput>, Subscription, std::time::Instant)>,
     /// How many rows a project's session list shows past its first few, by project id (absent:
@@ -582,10 +599,7 @@ pub struct Workbench {
     pub(crate) expanded_session_lists: std::collections::HashMap<String, usize>,
     /// What the Sessions list is narrowed to, from the sidebar's Filter menu.
     pub(crate) session_filter: crate::sidebar::SessionFilter,
-    /// The devices whose sessions are unfolded in the sidebar, and how many rows each one shows
-    /// past its first few (absent: the first few).
-    pub(crate) expanded_devices: std::collections::HashMap<String, usize>,
-    /// The device whose sidebar row is being renamed, and its field.
+    /// The device whose row in the Devices panel is being renamed, and its field.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) device_rename: Option<(String, Entity<ui::TextInput>, Subscription, std::time::Instant)>,
     /// The debounced write of the workspace state (`save_soon`).
@@ -744,14 +758,11 @@ impl Workbench {
         })
         .detach();
         apply_ui_settings(cx);
-        let continuous = agent_ui::cloud::ContinuousAgents::global(cx);
-        cx.subscribe_in(&continuous, window, |this, _, event: &agent_ui::cloud::ContinuousEvent, window, cx| this.launch_continuous(event, window, cx))
-            .detach();
         Self::watch_closed_pull_requests(cx);
-        agent_ui::cloud::sidebar::watch(cx);
         #[cfg(not(target_family = "wasm"))]
         collaboration::device_list::watch(cx);
         Self::watch_hosted_browser_runs(cx);
+        let (sidebar_visible, bottom_visible) = (state.layout.sidebar_visible, state.layout.bottom_pane_visible);
         let mut this = Self {
             state,
             store,
@@ -762,9 +773,11 @@ impl Workbench {
             drag: None,
             should_move_window: false,
             sidebar_overlay_open: false,
-            dashboard_all_sessions: false,
             title_leading_end: Rc::new(Cell::new(px(0.))),
+            title_trailing_end: Rc::new(Cell::new(px(0.))),
             centre_maximized: false,
+            sidebar_motion: ui::Transition::new(sidebar_visible),
+            bottom_motion: ui::Transition::new(bottom_visible),
             follow_system_appearance: true,
             file_tree: None,
             settings_panel: None,
@@ -802,22 +815,22 @@ impl Workbench {
             session_panes: Default::default(),
             pending_selections: Default::default(),
             pending_imports: Default::default(),
+            pending_session_focus: None,
             account_menu: None,
             account_menu_pressed: None,
             secondary: None,
             secondary_scroll: gpui::ScrollHandle::new(),
-            inbox: None,
             pending_team_send: None,
             pending_history_agent: None,
             pending_terminals: HashMap::new(),
             next_terminal_tab: 0,
-            continuous_projects: Vec::new(),
             close_guard: Default::default(),
             pending_tab_close: None,
             folder_picker_requested: false,
             window_label: None,
             document_state: None,
             window_tabs_preview: None,
+            window_tab_scroll: gpui::ScrollHandle::new(),
             tab_scrolls: Default::default(),
             fullscreen_group: None,
             _references_full_screen: None,
@@ -825,11 +838,11 @@ impl Workbench {
             bottom_full_screen: false,
             jump_list: Default::default(),
             onboarding_reopened: false,
-            tree_git_status: None,
+            settings_yield_centre: false,
+            project_hub: None,
             session_rename: None,
             expanded_session_lists: Default::default(),
             session_filter: Default::default(),
-            expanded_devices: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             device_rename: None,
             save_task: None,
@@ -839,10 +852,12 @@ impl Workbench {
             // (a tab closes, a panel goes away), take it back right here.
             _focus_lost: cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)),
         };
-        // Settings had a tab of its own for a while, and a saved workspace may still hold one.
-        // It has no view any more, so drop it rather than leave a tab that draws nothing.
+        // Settings had a tab of its own for a while, and cloud agents a screen; a saved workspace
+        // may still hold either. Neither has a view any more, so drop the tab rather than leave
+        // one that draws nothing.
         this.state.close_resource("settings", "settings");
-        this.sync_continuous_projects(cx);
+        this.state.close_resource_kind("cloud-runs");
+        this.state.close_resource_kind("cloud-run");
         this.publish_projects(cx);
         this.observe_ui_extensions(window, cx);
         this
@@ -894,9 +909,11 @@ impl Workbench {
             self.group_history.insert(0, active);
             self.group_history.truncate(32);
         }
-        // A tab that opens or comes to the front covers the welcome.
+        // A tab that opens or comes to the front covers the welcome, and wants the centre
+        // Settings may be filling.
         if self.state.focused_tabs().map(|tabs| (tabs.active, tabs.tabs.len())) != front {
             self.onboarding_reopened = false;
+            self.settings_yield_centre = true;
         }
         let max_tabs = settings::get(cx).max_open_tabs.max(0.) as usize;
         let dirty = &self.dirty_tabs;
@@ -905,22 +922,8 @@ impl Workbench {
             open.iter().any(|(group, open)| open == tab && dirty.contains(&centre_views::view_key(*group, tab)))
         });
         self.save_soon(cx);
-        self.sync_continuous_projects(cx);
         self.publish_projects(cx);
         cx.notify();
-    }
-
-    /// Continuous agents run only in open local projects.
-    fn sync_continuous_projects(&mut self, cx: &mut Context<Self>) {
-        if cfg!(target_family = "wasm") {
-            return;
-        }
-        let projects: Vec<PathBuf> = self.state.projects.iter().filter(|project| !project.is_remote()).map(|project| PathBuf::from(&project.path)).collect();
-        if projects == self.continuous_projects {
-            return;
-        }
-        self.continuous_projects = projects.clone();
-        agent_ui::cloud::ContinuousAgents::global(cx).update(cx, |agents, cx| agents.set_open_projects(projects, cx));
     }
 
     /// The editor of the file tab in front.
@@ -1008,17 +1011,28 @@ impl Workbench {
     /// Creates the tool views the layout shows, for the project in front, and drops the ones of
     /// a project that left.
     fn sync_tool_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Settings fills the centre while its sidebar is up, so a tab opened from anywhere else
+        // -- the palette, a shortcut, the title row -- would open behind it and show nothing.
+        // Settings hands the centre back, sidebar and all, as closing it does.
+        if std::mem::take(&mut self.settings_yield_centre) && self.settings_takes_the_centre() {
+            cx.defer_in(window, |this, window, cx| this.close_settings_sidebar(window, cx));
+        }
         let root = self.state.active_project().map(|project| PathBuf::from(&project.path));
         let view = self.state.layout.sidebar_view;
+        self.sync_project_hub(cx);
 
         let stale_tree = self.file_tree.as_ref().is_some_and(|(tree, _)| Some(tree.read(cx).root()) != root.as_deref());
         if stale_tree || root.is_none() {
             self.file_tree = None;
         }
-        if self.file_tree.is_none() && view == SidebarView::Files && let Some(root) = root.clone() {
+        if self.file_tree.is_none()
+            && view == SidebarView::Files
+            && let Some(root) = root.clone()
+            && let Some(watcher) = self.project_hub.as_ref().map(|hub| hub.watcher.clone())
+        {
             let tree = cx.new(|cx| match remote_projects::file_tree_fs(&root) {
-                Some(fs) => FileTree::with_fs(root, fs, cx),
-                None => FileTree::new(root, window, cx),
+                Some(fs) => FileTree::with_fs(root, fs, &watcher, cx),
+                None => FileTree::new(root, &watcher, window, cx),
             });
             let subscription = cx.subscribe_in(&tree, window, |this, _, event: &FileTreeEvent, window, cx| match event {
                 FileTreeEvent::OpenFiles(paths) => {
@@ -1116,9 +1130,6 @@ impl Workbench {
         if view == SidebarView::Settings {
             self.ensure_settings_panel(None, window, cx);
         }
-        if view == SidebarView::Notifications {
-            self.ensure_inbox(window, cx);
-        }
 
         self.sync_centre_views(window, cx);
         if settings::get(cx).show_outline {
@@ -1148,7 +1159,7 @@ impl Workbench {
                 Some(discover) => GitPanel::with_discovery(git_root, discover, window, cx),
                 None => GitPanel::new(git_root, window, cx),
             });
-            let subscription = cx.subscribe(&git, |this, _, event: &GitPanelEvent, cx| match event {
+            let subscription = cx.subscribe_in(&git, window, |this, _, event: &GitPanelEvent, window, cx| match event {
                 GitPanelEvent::OpenFile(path) => {
                     let path = path.to_string_lossy().into_owned();
                     this.update_state(cx, |state| state.open_file(&path));
@@ -1158,6 +1169,7 @@ impl Workbench {
                     this.secondary = section.map(crate::secondary::Secondary::Git);
                     cx.notify();
                 }
+                GitPanelEvent::ShowDialog(dialog) => this.open_modal(dialog.clone(), window, cx),
             });
             // The selected repository, for views that follow it (`context-references.ts`).
             let observer = cx.observe(&git, |_, git, cx| {
@@ -1165,6 +1177,7 @@ impl Workbench {
                 workbench_api::set_git_repository(cx, root);
             });
             self.git_panel = Some((git, [subscription, observer]));
+            self.sync_git_panel_watch(cx);
         }
 
         // Each project keeps its own terminals: the ones of the project that left wait for it.
@@ -1201,58 +1214,27 @@ impl Workbench {
         }
     }
 
-    /// Keeps the Files tool's git colors current: the status of the project's repository, read
-    /// every few seconds off the UI thread while the tree is open (local projects).
-    fn sync_tree_git_status(&mut self, cx: &mut Context<Self>) {
-        let Some((tree, _)) = &self.file_tree else {
-            self.tree_git_status = None;
-            return;
-        };
-        let root = tree.read(cx).root().to_path_buf();
-        if self.tree_git_status.as_ref().is_some_and(|(polled, _)| *polled == root) {
-            return;
-        }
-        if remote_projects::git_discovery(&root).is_some() {
-            self.tree_git_status = None;
-            return;
-        }
-        let tree = tree.downgrade();
-        let polled = root.clone();
-        let task = cx.spawn(async move |_, cx| {
-            loop {
-                let Ok(wanted) = tree.read_with(cx, |tree, _| tree.wants_git_status()) else { break };
-                if wanted {
-                    let root = root.clone();
-                    let status = cx
-                        .background_spawn(async move {
-                            let repo = git_panel::discover_repository(&root)?;
-                            let status = repo.status().ok()?;
-                            let files = status
-                                .files
-                                .into_iter()
-                                .map(|file| file_tree::GitFileStatus {
-                                    path: file.path,
-                                    kind: match file.status {
-                                        git_panel::FileStatus::Modified => file_tree::GitStatusKind::Modified,
-                                        git_panel::FileStatus::Added => file_tree::GitStatusKind::Added,
-                                        git_panel::FileStatus::Deleted => file_tree::GitStatusKind::Deleted,
-                                        git_panel::FileStatus::Renamed => file_tree::GitStatusKind::Renamed,
-                                        git_panel::FileStatus::Untracked => file_tree::GitStatusKind::Untracked,
-                                    },
-                                    staged: file.staged,
-                                })
-                                .collect();
-                            Some((repo.root().to_path_buf(), files))
-                        })
-                        .await;
-                    if tree.update(cx, |tree, cx| tree.set_git_status(status, cx)).is_err() {
-                        break;
-                    }
-                }
-                cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
-            }
-        });
-        self.tree_git_status = Some((polled, task));
+    pub(crate) fn show_tree_git_status(&mut self, store: &Entity<git_panel::GitStore>, cx: &mut Context<Self>) {
+        let Some((tree, _)) = &self.file_tree else { return };
+        let store = store.read(cx);
+        let Some(Ok(status)) = store.status() else { return };
+        let files = status
+            .files
+            .iter()
+            .map(|file| file_tree::GitFileStatus {
+                path: file.path.clone(),
+                kind: match file.status {
+                    git_panel::FileStatus::Modified | git_panel::FileStatus::Conflicted => file_tree::GitStatusKind::Modified,
+                    git_panel::FileStatus::Added => file_tree::GitStatusKind::Added,
+                    git_panel::FileStatus::Deleted => file_tree::GitStatusKind::Deleted,
+                    git_panel::FileStatus::Renamed => file_tree::GitStatusKind::Renamed,
+                    git_panel::FileStatus::Untracked => file_tree::GitStatusKind::Untracked,
+                },
+                staged: file.staged,
+            })
+            .collect();
+        let repo_root = store.repository().root().to_path_buf();
+        tree.update(cx, |tree, cx| tree.set_git_status(Some((repo_root, files)), cx));
     }
 
     fn ensure_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TerminalPanel> {
@@ -1350,125 +1332,6 @@ impl Workbench {
         self.open_modal(picker, window, cx);
     }
 
-    /// The rail's Help menu: what's new, the docs, the community and feedback.
-    pub fn show_help_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let urls = account::urls(cx);
-        let open = |label: &'static str, icon: ui::IconName, url: String| -> MenuEntry {
-            MenuItem::new(label).icon(icon).external().on_select(move |_, cx| cx.open_outbound(&url)).into()
-        };
-        let entries = vec![
-            MenuItem::new("What's New")
-                .icon(ui::IconName::Megaphone)
-                .on_select(|window, cx| {
-                    if let Some(action) = cx.try_global::<keymap::CommandRegistry>().and_then(|registry| registry.action("help.showWhatsNew")) {
-                        window.dispatch_action(action, cx);
-                    }
-                })
-                .into(),
-            open("Documentation", ui::IconName::BookOpen, urls.docs()),
-            open("Community", ui::IconName::ChatBubbleText, account::service_urls::COMMUNITY_URL.into()),
-            MenuEntry::Separator,
-            MenuItem::new("Keyboard Shortcuts")
-                .icon(ui::IconName::Keyboard)
-                .shortcut("⇧?")
-                .on_select(|window, cx| window.dispatch_action(Box::new(ShowShortcuts), cx))
-                .into(),
-            MenuItem::new("Send Feedback")
-                .icon(ui::IconName::Megaphone)
-                .on_select({
-                    let weak = cx.weak_entity();
-                    move |window, cx| {
-                        weak.update(cx, |this, cx| {
-                            let dialog = cx.new(|cx| account::FeedbackDialog::new(env!("CARGO_PKG_VERSION"), window, cx));
-                            this.open_modal(dialog, window, cx);
-                        })
-                        .ok();
-                    }
-                })
-                .into(),
-        ];
-        self.show_menu("help", entries, position, Anchor::BottomLeft, window, cx);
-    }
-
-    /// The rail's Run dropdown: the same actions as the run menu, grouped by source.
-    pub fn show_run_dropdown(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.state.active_project().map(|project| PathBuf::from(&project.path)) else {
-            notifications::info(cx, "Open a project to run its scripts");
-            return;
-        };
-        let weak = cx.weak_entity();
-        let workspace_path = Some(root.to_string_lossy().into_owned());
-        let lens_editor = self.active_editor().filter(|editor| !editor.read(cx).is_untitled());
-        let lenses = lens_editor
-            .as_ref()
-            .map(|editor| {
-                let editor = editor.read(cx);
-                run_actions::lens_actions(editor.path(), &editor.runnable_lenses())
-            })
-            .unwrap_or_default();
-        let lens_target = lens_editor.map(|editor| editor.downgrade());
-        let actions = run_actions::with_lens_group(run_actions::discover(&root, &run_actions::load_custom_actions()), &lenses);
-
-        let mut entries: Vec<MenuEntry> = Vec::new();
-        let mut group: Option<String> = None;
-        for action in actions {
-            if group.as_deref() != Some(action.source_label.as_str()) {
-                if group.is_some() {
-                    entries.push(MenuEntry::Separator);
-                }
-                entries.push(MenuEntry::Label(action.source_label.clone().into()));
-                group = Some(action.source_label.clone());
-            }
-            let weak = weak.clone();
-            let lens_target = lens_target.clone();
-            let item = MenuItem::new(action.name.clone()).icon(ui::IconName::Play).tooltip(action.command.clone()).on_select(move |window, cx| {
-                if let (Some(index), Some(editor)) = (action.lens, lens_target.as_ref()) {
-                    editor.update(cx, |editor, cx| editor.run_runnable_lens(index, window, cx)).ok();
-                    return;
-                }
-                let command = action.command.clone();
-                let cwd = action.working_directory.clone();
-                weak.update(cx, |this, cx| {
-                    this.update_state(cx, |state| state.show_bottom_tab(workspace::BottomTab::Terminal));
-                    let terminal = this.ensure_terminal(window, cx);
-                    terminal.update(cx, |terminal, cx| terminal.run_command(&command, Some(cwd), window, cx));
-                })
-                .ok();
-            });
-            entries.push(item.into());
-        }
-        if entries.is_empty() {
-            entries.push(MenuEntry::Text("No scripts or tasks found in this project".into()));
-        }
-        entries.push(MenuEntry::Separator);
-        let manage = |label: &'static str, icon: ui::IconName, request: fn() -> run_actions::ManageRequest| {
-            let weak = weak.clone();
-            let workspace_path = workspace_path.clone();
-            MenuItem::new(label)
-                .icon(icon)
-                .on_select(move |window, cx| {
-                    let workspace_path = workspace_path.clone();
-                    weak.update(cx, |this, cx| this.manage_run_action(request(), workspace_path, window, cx)).ok();
-                })
-                .into()
-        };
-        entries.push(manage("New action…", ui::IconName::Plus, || run_actions::ManageRequest::New));
-        entries.push(manage("Manage workspace…", ui::IconName::Gear, || run_actions::ManageRequest::Workspace));
-        if self.open_menu.as_ref().is_some_and(|menu| menu.key.as_ref() == "run-actions") {
-            self.close_menu(window, cx);
-            return;
-        }
-        // A 224px dropdown with a search field, opening beside the rail from the
-        // button rather than wherever the pointer was.
-        let x = metrics::workbench_gap() + metrics::rail_control() + px(6.);
-        let y = if position.y > px(0.) { position.y + px(12.) } else { window.viewport_size().height - px(48.) };
-        self.open_menu = Some(
-            OpenMenu::sized("run-actions", entries, ui::MenuSize::Default, point(x, y), Anchor::BottomLeft, window, cx, |this: &mut Self, _| this.open_menu = None)
-                .searchable("Search actions", "No actions match", cx),
-        );
-        cx.notify();
-    }
-
     /// New action…, Edit action… and Delete action… from the run menu.
     pub fn manage_run_action(&mut self, request: run_actions::ManageRequest, workspace_path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         match request {
@@ -1502,7 +1365,12 @@ impl Workbench {
 
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
         if Self::is_narrow(window) {
-            self.sidebar_overlay_open = !self.sidebar_overlay_open;
+            if self.secondary.is_some() {
+                self.close_secondary(window, cx);
+                self.sidebar_overlay_open = true;
+            } else {
+                self.sidebar_overlay_open = !self.sidebar_overlay_open;
+            }
             cx.notify();
         } else {
             self.update_state(cx, |state| state.layout.sidebar_visible = !state.layout.sidebar_visible);
@@ -1516,6 +1384,9 @@ impl Workbench {
             return;
         }
         let narrow = Self::is_narrow(window);
+        if narrow && self.secondary.is_some() {
+            self.close_secondary(window, cx);
+        }
         let shown = if narrow { self.sidebar_overlay_open } else { self.state.layout.sidebar_visible };
         self.remember_settings_return(view);
         if shown && self.state.layout.sidebar_view == view {
@@ -1572,9 +1443,11 @@ impl Workbench {
     fn start_session(&mut self, project: Option<ProjectId>, cx: &mut Context<Self>) {
         self.centre_maximized = false;
         let agent = self.new_session_agent(cx);
+        let mut started = None;
         self.update_state(cx, |state| {
-            state.new_session(project, &agent);
+            started = Some(state.new_session(project, &agent));
         });
+        self.pending_session_focus = started;
     }
 
     /// The agent a new session starts with: the one used last, while this machine can run it,
@@ -1746,6 +1619,7 @@ impl Workbench {
         if Self::is_narrow(window) {
             self.sidebar_overlay_open = false;
         }
+        self.pending_session_focus = Some(id.clone());
         self.update_state(cx, |state| state.open_session(&id));
     }
 
@@ -1917,7 +1791,7 @@ impl Workbench {
     }
 
     /// Whether an overlay over the workbench holds the keyboard: a modal, a menu, the account
-    /// menu or the Inbox. Views built underneath must not take it from them.
+    /// menu or the secondary column. Views built underneath must not take it from them.
     pub(crate) fn overlay_has_focus(&self) -> bool {
         self.modal.is_some() || self.open_menu.is_some() || self.account_menu.is_some() || self.secondary.is_some()
     }
@@ -1975,24 +1849,6 @@ impl Workbench {
         }
     }
 
-    /// The bell: opens the Inbox beside the sidebar, or closes it.
-    fn show_notifications(&mut self, _: &ShowNotifications, window: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_sidebar_view(SidebarView::Notifications, window, cx);
-    }
-
-    /// The Inbox the sidebar shows, built on first use and kept afterwards.
-    pub(crate) fn ensure_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.inbox.is_some() {
-            return;
-        }
-        let panel = cx.new(notifications::InboxPanel::new);
-        // Escape in the Inbox hands the sidebar back to the tool it took over.
-        let subscription = cx.subscribe_in(&panel, window, |this, _, _: &gpui::DismissEvent, window, cx| {
-            this.close_sidebar_view(SidebarView::Notifications, window, cx);
-        });
-        self.inbox = Some((panel, subscription));
-    }
-
     pub(crate) fn close_secondary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.secondary = None;
         self.clear_git_section(cx);
@@ -2015,10 +1871,10 @@ impl Workbench {
         }
     }
 
-    /// The Inbox as a column beside the sidebar, with a resize edge as the sidebar has.
-    fn render_inbox_column(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    /// The secondary column beside the sidebar, with a resize edge as the sidebar has.
+    fn render_secondary_column(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let panel = self.render_secondary_panel(cx)?;
-        let resizing = matches!(self.drag, Some(Drag::Inbox { .. }));
+        let resizing = matches!(self.drag, Some(Drag::Secondary { .. }));
         let line = if resizing { cx.theme().colors.primary } else { cx.theme().colors.border_strong };
         // The hairline is always there, as the sidebar's is: the column has no surface of its
         // own, so without it there is nothing between it and the centre.
@@ -2029,70 +1885,50 @@ impl Workbench {
                 .flex_row()
                 .flex_none()
                 .h_full()
-                .w(px(self.state.layout.inbox_width.clamp(INBOX_MIN_WIDTH, INBOX_MAX_WIDTH)))
+                .w(px(self.state.layout.secondary_width.clamp(SECONDARY_MIN_WIDTH, SECONDARY_MAX_WIDTH)))
                 .child(div().flex().flex_col().flex_1().min_w_0().h_full().child(panel))
                 .child(resize_edge(
                     true,
                     hairline,
                     div()
-                        .id("inbox-resize")
+                        .id("secondary-resize")
                         .flex()
                         .justify_center()
                         .cursor_col_resize()
-                        .group("inbox-resize")
+                        .group("secondary-resize")
                         .child(
                             div()
                                 .w(px(1.))
                                 .h_full()
                                 .when(resizing, |this| this.bg(line))
-                                .group_hover("inbox-resize", move |style| style.bg(line)),
+                                .group_hover("secondary-resize", move |style| style.bg(line)),
                         )
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
-                                this.drag = Some(Drag::Inbox { start_x: event.position.x, start_width: this.state.layout.inbox_width });
+                                this.drag = Some(Drag::Secondary { start_x: event.position.x, start_width: this.state.layout.secondary_width });
                                 cx.stop_propagation();
                                 cx.notify();
                             }),
                         )
                         .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
                             if event.click_count() == 2 {
-                                this.update_state(cx, |state| state.layout.inbox_width = f32::from(notifications::inbox_width()));
+                                this.update_state(cx, |state| state.layout.secondary_width = SECONDARY_WIDTH);
                             }
                         })),
                 )),
         )
     }
 
-    /// In a narrow window the Inbox floats over the centre, as the sidebar does.
-    fn render_inbox_overlay(&self, narrow: bool, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    /// In a narrow window the secondary column floats over the centre, as the sidebar does. It
+    /// keeps its own width: the two are different tools, not two halves of one.
+    fn render_secondary_overlay(&self, narrow: bool, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if !narrow {
             return None;
         }
         let panel = self.render_secondary_panel(cx)?;
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .child(div().id("inbox-backdrop").absolute().inset_0().occlude().on_click(cx.listener(|this, _, window, cx| this.close_secondary(window, cx))))
-                .child(
-                    div()
-                        .absolute()
-                        .top(metrics::workbench_gap() + metrics::pane_header())
-                        .bottom(metrics::workbench_gap())
-                        .left(metrics::workbench_gap() + metrics::rail_control())
-                        .w(notifications::inbox_width())
-                        .flex()
-                        .flex_col()
-                        .rounded(metrics::island_radius())
-                        // Over the centre it really does float, so here it keeps a surface, a
-                        // corner and a shadow; docked beside the sidebar it has none of them.
-                        .bg(gpui::Hsla { a: 1., ..cx.theme().colors.surface })
-                        .shadow(cx.theme().shadows.popover.clone())
-                        .occlude()
-                        .child(panel),
-                ),
-        )
+        let dismiss = cx.listener(|this: &mut Self, _, window, cx| this.close_secondary(window, cx));
+        Some(crate::sidebar::narrow_overlay("secondary-backdrop", px(SECONDARY_WIDTH), dismiss, panel, cx))
     }
 
     /// "Editor: 110%" at the top right for a moment after a zoom level changes.
@@ -2462,7 +2298,10 @@ impl Workbench {
             match event {
                 account::AccountMenuEvent::OpenSettings(page) => this.open_settings_page(*page, window, cx),
                 account::AccountMenuEvent::OpenTeam => this.update_state(cx, |state| state.open_resource("team", "", "Team")),
-                account::AccountMenuEvent::OpenDevices => this.open_devices(cx),
+                account::AccountMenuEvent::SendFeedback => {
+                    let dialog = cx.new(|cx| account::FeedbackDialog::new(env!("CARGO_PKG_VERSION"), window, cx));
+                    this.open_modal(dialog, window, cx);
+                }
             }
             cx.notify();
         });
@@ -2646,15 +2485,6 @@ impl Workbench {
                     }
                 })
                 .into(),
-            MenuItem::new("New chat")
-                .icon(ui::IconName::ChatBubbleText)
-                .on_select({
-                    let weak = weak.clone();
-                    move |_, cx| {
-                        weak.update(cx, |this, cx| this.start_session(None, cx)).ok();
-                    }
-                })
-                .into(),
         ];
         if let Some(project) = project.filter(|project| !project.is_remote()) {
             let path = project.path.clone();
@@ -2670,7 +2500,6 @@ impl Workbench {
             };
             entries.push(MenuEntry::Separator);
             entries.push(tool("Skills", ui::IconName::BookOpen, agent_ui::skills::RESOURCE_KIND, "Skills"));
-            entries.push(tool("Cloud agents", ui::IconName::Cloud, agent_ui::cloud::RUNS_KIND, "Cloud Agents"));
             entries.push(tool("History", ui::IconName::History, "history", "History"));
         }
         entries
@@ -2730,6 +2559,16 @@ impl Workbench {
                     .into(),
             );
         }
+        let id = id.clone();
+        entries.push(
+            MenuItem::new("Close project")
+                .icon(ui::IconName::X)
+                .on_select(move |window, cx| {
+                    let id = id.clone();
+                    weak.update(cx, |this, cx| this.close_tabs_guarded(move |state| state.close_project(&id), window, cx)).ok();
+                })
+                .into(),
+        );
         entries
     }
 
@@ -2864,11 +2703,11 @@ impl Workbench {
                     .clamp(f32::from(metrics::sidebar_min_width()), max);
                 self.state.layout.sidebar_width = width;
             }
-            Drag::Inbox { start_x, start_width } => {
+            Drag::Secondary { start_x, start_width } => {
                 let sidebar = if self.state.layout.sidebar_visible { self.state.layout.sidebar_width } else { 0. };
-                let max = f32::from(viewport.width - metrics::min_centre_width() - metrics::rail_control() - px(sidebar)).max(INBOX_MIN_WIDTH);
-                let width = (start_width + f32::from(event.position.x - start_x)).clamp(INBOX_MIN_WIDTH, max.min(INBOX_MAX_WIDTH));
-                self.state.layout.inbox_width = width;
+                let max = f32::from(viewport.width - metrics::min_centre_width() - metrics::rail_control() - px(sidebar)).max(SECONDARY_MIN_WIDTH);
+                let width = (start_width + f32::from(event.position.x - start_x)).clamp(SECONDARY_MIN_WIDTH, max.min(SECONDARY_MAX_WIDTH));
+                self.state.layout.secondary_width = width;
             }
             Drag::Split { split, horizontal, start, start_ratio } => {
                 let size = self.split_sizes.borrow().get(&split).copied().unwrap_or(px(0.));
@@ -2899,13 +2738,22 @@ impl Render for Workbench {
         self.publish_editor_index(window, cx);
         let theme = cx.theme().clone();
         let narrow = Self::is_narrow(window);
-        let fade_plane = if narrow && self.sidebar_overlay_open { theme.colors.surface } else { theme.colors.background };
+        let fade_plane = if narrow && (self.sidebar_overlay_open || self.secondary.is_some()) {
+            theme.colors.surface
+        } else {
+            theme.colors.background
+        };
         ui::set_sidebar_fade_plane(cx, fade_plane);
         // A full-screen editor group takes the whole workbench, sidebars included.
         let pane_fullscreen = self
             .fullscreen_group
             .is_some_and(|group| self.state.centre_panes().is_some_and(|panes| panes.group(group).is_some()));
-        let sidebar_column = self.state.layout.sidebar_visible && !narrow && !pane_fullscreen;
+        // The sidebar and the bottom pane slide; both are still drawn on the way out, so the
+        // frame they are leaving counts them in the layout until they have gone.
+        let sidebar_open = self.state.layout.sidebar_visible && !narrow && !pane_fullscreen;
+        self.sidebar_motion.frame(sidebar_open, window);
+        self.bottom_motion.frame(self.state.layout.bottom_pane_visible && !self.centre_maximized, window);
+        let sidebar_column = sidebar_open || self.sidebar_motion.visible();
         let window_tabs = self.window_tabs(window, cx);
         // With window tabs, the traffic lights sit in the tab row above the workbench.
         self.centre_traffic_lights(window);
@@ -2925,15 +2773,17 @@ impl Render for Workbench {
             .pr(metrics::workbench_gap())
             .child(self.render_title_leading(sidebar_column, traffic_lights, window, cx))
             .child(div().flex_1().min_w_0())
+            .children(self.render_title_trailing(cx))
             .children(self.render_window_controls(window, cx));
         let title_row = self.drag_region(title_row, cx);
         // The sidebar and the centre are one panel inside that frame, split by a hairline.
         let shell = ui::shell(cx, gpui::px(settings::get(cx).shell_border_width as f32))
             .when(sidebar_column, |this| this.child(self.render_sidebar_column(window, cx)))
-            .when(!narrow && !pane_fullscreen, |this| this.children(self.render_inbox_column(cx)))
+            .when(!narrow && !pane_fullscreen, |this| this.children(self.render_secondary_column(cx)))
             .relative()
             .child(self.render_centre(window, cx))
-            .children(self.render_sidebar_overlay(narrow, window, cx));
+            .children(self.render_sidebar_overlay(narrow, window, cx))
+            .children(self.render_secondary_overlay(narrow, cx));
         let body = div()
             .relative()
             .flex()
@@ -2956,8 +2806,7 @@ impl Render for Workbench {
             .flex_1()
             .min_h_0()
             .child(title_row)
-            .child(body)
-            .children(self.render_inbox_overlay(narrow, cx));
+            .child(body);
 
         let root = div()
             .id("workbench")
@@ -3034,7 +2883,6 @@ impl Render for Workbench {
             .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
             .on_action(|_: &ToggleFullscreen, window, _| window.toggle_fullscreen())
-            .on_action(cx.listener(Self::show_notifications))
             .on_action(cx.listener(Self::show_run_actions))
             .on_action(cx.listener(Self::show_local_history))
             .on_action(cx.listener(|this, _: &ShowProblems, _, cx| {
@@ -3050,16 +2898,11 @@ impl Render for Workbench {
                 let root = this.active_root();
                 this.update_state(cx, |state| state.open_resource(agent_ui::skills::RESOURCE_KIND, &root, "Skills"))
             }))
-            .on_action(cx.listener(|this, _: &ShowCloudAgents, _, cx| {
-                let root = this.active_root();
-                this.update_state(cx, |state| state.open_resource(agent_ui::cloud::RUNS_KIND, &root, "Cloud Agents"))
-            }))
             .on_action(cx.listener(Self::review_agent_changes))
             .on_action(cx.listener(|this, _: &agent_ui::review::KeepAllAgentChanges, _, cx| this.resolve_all_agent_changes(true, cx)))
             .on_action(cx.listener(|this, _: &agent_ui::review::RejectAllAgentChanges, _, cx| this.resolve_all_agent_changes(false, cx)))
             .on_action(cx.listener(|this, _: &agent_ui::review::KeepAgentHunk, _, cx| this.resolve_agent_hunk(true, cx)))
             .on_action(cx.listener(|this, _: &agent_ui::review::RejectAgentHunk, _, cx| this.resolve_agent_hunk(false, cx)))
-            .on_action(cx.listener(|this, _: &NewCloudSession, window, cx| this.start_cloud_session(window, cx)))
             .on_action(cx.listener(|this, _: &NewAthasAgentSession, _, cx| {
                 let project = this.state.active_project.clone();
                 this.centre_maximized = false;
@@ -3074,7 +2917,6 @@ impl Render for Workbench {
             .on_action(cx.listener(|this, _: &collaboration::OpenTeam, _, cx| {
                 this.update_state(cx, |state| state.open_resource("team", "", "Team"))
             }))
-            .on_action(cx.listener(|this, _: &collaboration::OpenDevices, _, cx| this.open_devices(cx)))
             .on_action(cx.listener(Self::share_session))
             .on_action(cx.listener(|this, _: &collaboration::ShareBuffer, window, cx| this.share_editor(false, window, cx)))
             .on_action(cx.listener(|this, _: &collaboration::ShareSelection, window, cx| this.share_editor(true, window, cx)))

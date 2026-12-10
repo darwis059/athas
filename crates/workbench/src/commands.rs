@@ -38,6 +38,9 @@ impl Workbench {
         self.remember_settings_return(view);
         self.leave_extension_view();
         if Self::is_narrow(window) {
+            if self.secondary.is_some() {
+                self.close_secondary(window, cx);
+            }
             self.sidebar_overlay_open = true;
         }
         self.update_state(cx, |state| {
@@ -246,10 +249,27 @@ impl Workbench {
         let delegate = match self.state.active_project().map(|project| PathBuf::from(&project.path)) {
             Some(root) => {
                 let github_root = root.clone();
+                let store = self.project_hub.as_ref().filter(|hub| hub.root == root).and_then(|hub| hub.git_store()).cloned();
                 delegate
-                    .with_git(move |cx| {
-                        let discover = git_discovery(&root);
-                        cx.background_spawn(async move { load_quick_open_git(&discover(&root)?) })
+                    .with_git(move |cx| match store {
+                        Some(store) => {
+                            let status = store.update(cx, |store, cx| store.current(cx));
+                            let repo = store.read(cx).repository().clone();
+                            cx.spawn(async move |cx| {
+                                let status = status.await.ok().and_then(Result::ok);
+                                // Held to here: a store dropped mid-read (the project left the front) never answers.
+                                drop(store);
+                                cx.background_spawn(async move { load_quick_open_git(&repo, status) }).await
+                            })
+                        }
+                        None => {
+                            let discover = git_discovery(&root);
+                            cx.background_spawn(async move {
+                                let repo = discover(&root)?;
+                                let status = repo.status().ok();
+                                load_quick_open_git(&repo, status)
+                            })
+                        }
                     })
                     .with_github(move |cx| github_panel::quick_open::load(github_root, cx))
             }
@@ -349,16 +369,6 @@ impl Workbench {
         view
     }
 
-    /// Opens the Devices view: the sessions this account syncs from your other machines, and the
-    /// one you pick, to drive. The web build has no devices of its own to show.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn open_devices(&mut self, cx: &mut Context<Self>) {
-        self.update_state(cx, |state| state.open_resource(collaboration::DEVICES_KIND, "", "Devices"));
-    }
-
-    #[cfg(target_family = "wasm")]
-    pub fn open_devices(&mut self, _cx: &mut Context<Self>) {}
-
     /// Opens Settings on a page: `general`, `appearance`, `keyboard`, …
     pub fn open_settings_page(&mut self, page: Option<&'static str>, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings_view(page, window, cx);
@@ -457,8 +467,7 @@ fn git_discovery(root: &std::path::Path) -> git_panel::Discover {
 }
 
 /// Changed files, branches and the last 50 commits (`useGitSection`).
-fn load_quick_open_git(repo: &std::sync::Arc<dyn git_panel::GitRepository>) -> Option<palette::QuickOpenGit> {
-    let status = repo.status().ok();
+fn load_quick_open_git(repo: &std::sync::Arc<dyn git_panel::GitRepository>, status: Option<git_panel::WorkingTree>) -> Option<palette::QuickOpenGit> {
     Some(palette::QuickOpenGit {
         repo: repo.root().to_path_buf(),
         current_branch: status.as_ref().map(|status| status.branch.clone()).filter(|branch| !branch.is_empty()),
@@ -473,6 +482,7 @@ fn load_quick_open_git(repo: &std::sync::Arc<dyn git_panel::GitRepository>) -> O
                     git_panel::FileStatus::Deleted => "D",
                     git_panel::FileStatus::Untracked => "U",
                     git_panel::FileStatus::Renamed => "R",
+                    git_panel::FileStatus::Conflicted => "!",
                 },
                 path: file.path,
                 staged: file.staged,

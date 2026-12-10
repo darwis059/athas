@@ -7,6 +7,8 @@
 
 mod accessibility;
 pub mod deep_link;
+#[cfg(feature = "dev-bridge")]
+mod dev_bridge;
 mod dispatch;
 pub mod gpu;
 #[cfg(target_os = "macos")]
@@ -91,7 +93,7 @@ pub fn startup(argv: &[String]) -> Startup {
             Ok(Bound::Listening(listener)) => serve(listener, sender.clone()),
             Ok(Bound::AlreadyRunning) => {
                 match protocol::send(&socket, &Message::Open { requests: requests.clone() }) {
-                    Ok(Reply::Ok) => return Startup::HandedOver,
+                    Ok(Reply::Ok | Reply::Dev { .. }) => return Startup::HandedOver,
                     Ok(Reply::Error { message }) => {
                         eprintln!("athas: the running Athas refused the request: {message}");
                         return Startup::HandedOver;
@@ -105,6 +107,9 @@ pub fn startup(argv: &[String]) -> Startup {
     if !requests.is_empty() {
         sender.unbounded_send(OpenEvent::Requests(requests)).ok();
     }
+    // This copy is the one that will draw: note the launch, so the next one knows whether this
+    // one finished.
+    paths::safe_start::begin();
     Startup::Primary(Primary { sender, receiver })
 }
 
@@ -127,6 +132,10 @@ fn serve(listener: transport::Listener, sender: UnboundedSender<OpenEvent>) {
                     Err(_) => Reply::Error { message: "Athas is quitting".into() },
                 },
                 Message::Ping => Reply::Ok,
+                #[cfg(feature = "dev-bridge")]
+                Message::Dev { window, command } => dev_bridge::request(window, command),
+                #[cfg(not(feature = "dev-bridge"))]
+                Message::Dev { .. } => Reply::Error { message: "this Athas was built without the dev bridge: cargo build -p athas --features dev-bridge".into() },
             })
             .ok();
         }
@@ -177,6 +186,7 @@ impl Primary {
             }
             window_state::flush(cx);
             windows::flush(cx);
+            paths::safe_start::finished();
             async {}
         })
         .detach();
@@ -192,6 +202,13 @@ impl Primary {
             }
         })
         .detach();
+        #[cfg(feature = "dev-bridge")]
+        dev_bridge::start(cx);
+        // The launch before this one never quit, so the window is opaque this time. Say so once,
+        // rather than leave a setting looking as though it stopped working.
+        if paths::safe_start::recovering() {
+            notifications::info(cx, "Athas closed unexpectedly last time, so the window is opaque this run. Glass comes back at the next clean start.");
+        }
         updater::start_background_checks(cx);
         true
     }

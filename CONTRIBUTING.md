@@ -4,12 +4,12 @@ Thank you for contributing to Athas! Please check existing issues and pull reque
 
 ## Setup
 
-See [setup guides](https://athas.dev/docs/contributing) for your platform.
-
 Prerequisites:
 
 - [Rust](https://rustup.rs): the toolchain in `rust-toolchain.toml` installs itself on the first
   build.
+- On macOS, the Xcode Command Line Tools (`xcode-select --install`).
+- On Windows, Visual Studio Build Tools with the Desktop development with C++ workload.
 - On Linux, the libraries listed in the [README](README.md#development).
 
 ```bash
@@ -25,8 +25,6 @@ build rather than work on it, pass `--release`.
 - `crates/`: the app, one crate per part (`workbench` is the window's shell, `editor`, `agent_ui`,
   `git_panel`, `terminal_view`, `settings_ui`, ...; `ui` and `theme` hold the shared controls and
   design tokens).
-- `core/`: the Rust crates the app is built on (git, LSP, terminal, database, ACP, ...), a
-  workspace of their own that the app uses by path.
 - `extensions/official/`: the official extension manifests.
 
 ## Checking the UI without a window

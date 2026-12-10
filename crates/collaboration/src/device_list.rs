@@ -13,9 +13,15 @@ use ui::IconName;
 
 use crate::sharing::{self, SharedItem};
 
-/// How often the devices are read again. A device's own sessions stream to it; this list only
-/// has to be fresh enough for "a minute ago" to be true.
+/// How often the devices are read again when the list is moving. A device's own sessions
+/// stream to it; this list only has to be fresh enough for "a minute ago" to be true.
 const POLL: Duration = Duration::from_secs(30);
+
+/// How far the reads drift apart while the answer keeps coming back the same. This is one
+/// request per running copy of Athas, forever, and an account's machines change a few times a
+/// day at most -- reading it every half minute asked the service two thousand times a day to
+/// be told nothing had happened.
+const SETTLED_POLL: Duration = Duration::from_secs(10 * 60);
 
 /// A machine of this account's, with the sessions it syncs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,20 +322,42 @@ pub fn watch(cx: &mut App) {
     cx.default_global::<DeviceList>().watching = true;
     apply_chosen_name(cx);
     cx.spawn(async move |cx| {
+        let mut interval = POLL;
+        let mut until_next = Duration::ZERO;
+        let mut was_active = false;
         loop {
-            match cx.update(|cx| session(cx)) {
-                Some((client, token)) => {
-                    let options = cx.background_spawn(async move { sharing::fetch_options(&client, &token) }).await;
-                    if let Ok(options) = options {
-                        cx.update(|cx| {
-                            let devices = group_with_names(&options.items, &sharing::device_id(), &sharing::device_name(), cx);
-                            set(devices, options.sessions_enabled, cx);
-                        });
-                    }
-                }
-                // Signed out: the list is not stale, it is empty.
-                None => cx.update(|cx| set(Vec::new(), false, cx)),
+            let active = cx.update(window_is_active);
+            // Coming back to the window is the moment the sidebar is read, so the list is
+            // refreshed then rather than up to `interval` later.
+            if active && !was_active {
+                until_next = Duration::ZERO;
+                interval = POLL;
             }
+            was_active = active;
+
+            // Nothing reads this list while the app is behind another window. A copy left open
+            // overnight used to ask about devices nobody could see, two and a half thousand
+            // times before morning.
+            if active && until_next.is_zero() {
+                let changed = match cx.update(|cx| session(cx)) {
+                    Some((client, token)) => {
+                        match cx.background_spawn(async move { sharing::fetch_options(&client, &token) }).await {
+                            Ok(options) => cx.update(|cx| {
+                                let devices = group_with_names(&options.items, &sharing::device_id(), &sharing::device_name(), cx);
+                                set(devices, options.sessions_enabled, cx)
+                            }),
+                            // A failed read is not an answer, so it does not slow the next one.
+                            Err(_) => true,
+                        }
+                    }
+                    // Signed out: the list is not stale, it is empty.
+                    None => cx.update(|cx| set(Vec::new(), false, cx)),
+                };
+                interval = next_interval(interval, changed);
+                until_next = interval;
+            }
+
+            until_next = until_next.saturating_sub(POLL);
             cx.background_executor().timer(POLL).await;
         }
     })
@@ -359,7 +387,9 @@ pub fn refresh(cx: &mut App) {
     .detach();
 }
 
-fn set(devices: Vec<Device>, sessions_enabled: bool, cx: &mut App) {
+/// Whether the answer differed from the one already held, which is what tells the watcher
+/// whether to keep asking as often as it has been.
+fn set(devices: Vec<Device>, sessions_enabled: bool, cx: &mut App) -> bool {
     let list = cx.default_global::<DeviceList>();
     let changed = list.devices != devices || list.sessions_enabled != sessions_enabled || !list.loaded;
     list.devices = devices;
@@ -368,12 +398,65 @@ fn set(devices: Vec<Device>, sessions_enabled: bool, cx: &mut App) {
     if changed {
         cx.refresh_windows();
     }
+    changed
+}
+
+/// The wait after a read: back to the shortest one when something moved, otherwise twice the
+/// last, up to `SETTLED_POLL`.
+fn next_interval(current: Duration, changed: bool) -> Duration {
+    if changed { POLL } else { (current * 2).min(SETTLED_POLL) }
+}
+
+/// Whether any of this app's windows is the one in front. Asked of the whole app rather than
+/// of a window, because the watcher is global and outlives any of them.
+fn window_is_active(cx: &mut App) -> bool {
+    cx.windows().into_iter().any(|handle| handle.update(cx, |_, window, _| window.is_window_active()).unwrap_or(false))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sharing::{ShareKind, Visibility};
+
+    #[test]
+    fn a_settled_list_is_asked_about_less_and_less() {
+        // Every step is one request per running copy of Athas, so the walk up matters: half a
+        // minute apart is two and a half thousand a day, ten minutes apart is a hundred and
+        // forty.
+        let mut interval = POLL;
+        let mut waits = vec![interval];
+        for _ in 0..8 {
+            interval = next_interval(interval, false);
+            waits.push(interval);
+        }
+        assert_eq!(
+            waits,
+            vec![
+                Duration::from_secs(30),
+                Duration::from_secs(60),
+                Duration::from_secs(120),
+                Duration::from_secs(240),
+                Duration::from_secs(480),
+                SETTLED_POLL,
+                SETTLED_POLL,
+                SETTLED_POLL,
+                SETTLED_POLL,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_list_that_moved_is_asked_about_at_once_again() {
+        assert_eq!(next_interval(SETTLED_POLL, true), POLL);
+        assert_eq!(next_interval(Duration::from_secs(240), true), POLL);
+    }
+
+    #[test]
+    fn a_failed_read_does_not_count_as_an_unchanged_answer() {
+        // The watcher passes `true` for an error, so a service that is down for a minute does
+        // not leave the list ten minutes stale once it comes back.
+        assert_eq!(next_interval(Duration::from_secs(480), true), POLL);
+    }
 
     fn item(id: &str, device: &str, name: &str, updated_at: i64) -> SharedItem {
         SharedItem {

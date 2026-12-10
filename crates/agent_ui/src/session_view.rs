@@ -248,8 +248,6 @@ pub struct SessionView {
     pub(crate) drawn_runs: RefCell<crate::selection::DrawnRuns>,
     /// Decoded thumbnails of the images sent with prompts, by their base64 data.
     pub(crate) thumbnails: RefCell<HashMap<String, Option<Arc<gpui::Image>>>>,
-    /// The tool calls each cloud run's log shows so far, by the agent message the run fills.
-    pub(crate) cloud_tool_calls: HashMap<usize, Vec<crate::cloud::transcript::CloudToolCall>>,
     pub(crate) open_menu: Option<OpenMenu>,
     /// The sandbox itself, made as soon as one is chosen. The session's, not the host's: it is
     /// started and filled before any agent exists, and handed to the host when one does.
@@ -261,6 +259,9 @@ pub struct SessionView {
     /// The last failure in full, for the tooltip: the row has room for a few words.
     #[cfg(not(target_family = "wasm"))]
     sandbox_error: Option<gpui::SharedString>,
+    /// The question asked before the workspace is copied somewhere that is not this machine.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) sandbox_confirm: Option<(Entity<ui::AlertDialog>, gpui::Subscription)>,
     #[cfg(not(target_family = "wasm"))]
     sandbox_task: Option<Task<()>>,
     /// Each provider's own sandboxes, by provider id, as it last listed them. Asked for when the
@@ -324,9 +325,6 @@ pub struct SessionView {
     shown_status: SessionStatus,
     pub(crate) pull_request: Option<crate::pull_request::BranchPullRequest>,
     pub(crate) pull_request_poll: Option<Task<()>>,
-    /// Follows the cloud run going now, in a session that runs in the cloud.
-    pub(crate) cloud_poll: Option<Task<()>>,
-    pub(crate) last_cloud_run: Option<crate::cloud::CloudRun>,
     /// Unreviewed agent changes: files, lines added, lines removed.
     pub(crate) review_totals: (usize, usize, usize),
     /// User messages whose turn changed files, so they can be restored.
@@ -340,8 +338,21 @@ pub struct SessionView {
     pub(crate) rules_budget_task: Option<Task<()>>,
     /// The side column's boxes, made the first time the column shows.
     pub(crate) side_boxes: Option<Entity<crate::dock_view::SessionDockView>>,
+    /// Where the open file's diff is scrolled.
+    pub(crate) changes_scroll: gpui::ScrollHandle,
+    /// What the pane beside the rail is showing: one file's diff, or every one of them.
+    pub(crate) changes_pane: Option<crate::changes_panel::ChangesPane>,
+    /// The rail's and its detail pane's widths while the user drags the island's edge, and the
+    /// drag in progress.
+    pub(crate) side_width: Option<f32>,
+    pub(crate) detail_width: Option<f32>,
+    pub(crate) side_drag: Option<crate::dock_view::SideDrag>,
     /// Whether the view was wide enough for the side column when last measured.
     pub(crate) side_wide: Option<bool>,
+    /// How far open the side column stands, so showing and putting it away is a movement rather
+    /// than a redraw. Made on the first frame, at rest wherever the column already is: a session
+    /// that opens with the column on must not play it sliding in.
+    pub(crate) side_motion: Option<ui::Transition>,
     /// Re-reads attached open files from their editors while any is attached.
     pub(crate) tab_watch: Option<crate::session_input::TabWatch>,
     /// When the session was last drawn in a focused window, for system notifications.
@@ -372,8 +383,6 @@ pub struct SessionView {
     pub(crate) dismissed_notices: HashSet<String>,
     /// The composer notice's action is under way (`actionPending`).
     pub(crate) notice_action_pending: bool,
-    /// The repositories a cloud session could run in, for its composer notice.
-    pub(crate) cloud_targets: crate::cloud::composer_notice::CloudTargets,
     /// Edit calls' files as they were when the calls started, by call id (`edit-diff-capture.ts`).
     pub(crate) edit_snapshots: HashMap<String, Option<crate::edit_capture::EditSnapshot>>,
     /// Edit calls already diffed or given up on.
@@ -449,9 +458,6 @@ struct Fixture {
     /// The running turn has waited this long for the agent's first answer.
     #[serde(rename = "waitingSeconds")]
     waiting_seconds: Option<u64>,
-    /// The cloud run the session sent last, instead of asking the service.
-    #[serde(rename = "cloudRun")]
-    cloud_run: Option<crate::cloud::CloudRun>,
     /// The session is being taken over from the agent and its history has not arrived yet.
     #[serde(default)]
     replaying: bool,
@@ -486,7 +492,7 @@ enum FixtureAttachment {
     Tab { title: String, path: Option<PathBuf>, kind: Option<String>, id: Option<String> },
 }
 
-/// Every session view alive, for [`SessionView::any_busy`].
+/// Every session view alive, so one can be found by its id and driven from elsewhere.
 #[derive(Default)]
 struct LiveSessions(Vec<gpui::WeakEntity<SessionView>>);
 
@@ -644,7 +650,6 @@ impl SessionView {
         let mut pinned_prompt = None;
         let mut waiting_seconds = None;
         let mut fixture_replaying = false;
-        let mut fixture_cloud_run = None;
         let (transcript, running, permission) = match fixture {
             Some(fixture) => {
                 if let Some(agent) = fixture.agent {
@@ -692,7 +697,6 @@ impl SessionView {
                     draft: pull_request.draft,
                 });
                 waiting_seconds = fixture.waiting_seconds;
-                fixture_cloud_run = fixture.cloud_run;
                 fixture_replaying = fixture.replaying;
                 (fixture.transcript, fixture.running, fixture.permission)
             }
@@ -729,7 +733,13 @@ impl SessionView {
             tab_watch: None,
             rules_budget_task: None,
             side_boxes: None,
+            changes_pane: None,
+            changes_scroll: gpui::ScrollHandle::new(),
+            side_width: None,
+            detail_width: None,
+            side_drag: None,
             side_wide: None,
+            side_motion: None,
             seen_at: None,
             following: cx.try_global::<settings::SettingsStore>().is_some_and(|_| settings::get(cx).ai_follow_agent),
             follow_last: None,
@@ -745,7 +755,6 @@ impl SessionView {
             draft_handed_off: false,
             dismissed_notices: HashSet::new(),
             notice_action_pending: false,
-            cloud_targets: Default::default(),
             edit_snapshots: HashMap::new(),
             edit_captured: HashSet::new(),
             auth_choices: None,
@@ -773,7 +782,6 @@ impl SessionView {
             quote_subscription: None,
             drawn_runs: RefCell::default(),
             thumbnails: RefCell::default(),
-            cloud_tool_calls: HashMap::new(),
             open_menu: None,
             #[cfg(not(target_family = "wasm"))]
             sandbox_runtime: None,
@@ -781,6 +789,8 @@ impl SessionView {
             sandbox_work: None,
             #[cfg(not(target_family = "wasm"))]
             sandbox_error: None,
+            #[cfg(not(target_family = "wasm"))]
+            sandbox_confirm: None,
             #[cfg(not(target_family = "wasm"))]
             sandbox_task: None,
             #[cfg(not(target_family = "wasm"))]
@@ -824,8 +834,6 @@ impl SessionView {
             shown_status: SessionStatus::Idle,
             pull_request: None,
             pull_request_poll: None,
-            cloud_poll: None,
-            last_cloud_run: None,
             _subscriptions: subscriptions,
         };
         let weak = cx.weak_entity();
@@ -848,9 +856,6 @@ impl SessionView {
                 let end = composer.text().len();
                 composer.insert_chip(end..end, &name, crate::composer::ChipTone::Accent, Some(format!("@{relative}")), cx);
             });
-        }
-        if fixture_cloud_run.is_some() {
-            this.last_cloud_run = fixture_cloud_run;
         }
         match fixture_pull_request {
             Some(pull_request) => this.pull_request = Some(pull_request),
@@ -969,30 +974,13 @@ impl SessionView {
         &self.transcript
     }
 
-    /// The cloud run the session started last (its pull request in `pr_url`, its spend through
-    /// `cloud::environment::run_spent_micros`), for the dock's folded summary row.
-    pub fn last_cloud_run(&self) -> Option<&crate::cloud::CloudRun> {
-        self.last_cloud_run.as_ref()
-    }
-
     pub fn is_running(&self) -> bool {
-        self.turn.is_some() || self.cloud_poll.is_some()
+        self.turn.is_some()
     }
 
     /// What to tell the device driving this session from elsewhere.
     fn remote_outcome(&self) -> RemoteOutcome {
         RemoteOutcome { open: true, running: self.is_running(), queued: self.queue.len(), error: None }
-    }
-
-    /// Whether any session is running a turn or starting its agent (`isAgentBusy`), so a
-    /// continuous agent waits instead of starting beside it.
-    pub fn any_busy(cx: &App) -> bool {
-        cx.try_global::<LiveSessions>().is_some_and(|live| {
-            live.0.iter().filter_map(|session| session.upgrade()).any(|session| {
-                let session = session.read(cx);
-                session.is_running() || matches!(session.agent, AgentState::Starting)
-            })
-        })
     }
 
     /// Why the session cannot move to another window now (`getAgentWindowTransferBlocker`).
@@ -1227,7 +1215,6 @@ impl SessionView {
             self.markdown.borrow_mut().retain(|entry, _| *entry < index);
             self.drawn_runs.borrow_mut().retain(|entry, _| *entry < index);
             self.text_selection = None;
-            self.cloud_tool_calls.retain(|entry, _| *entry < index);
             self.executing_plans.retain(|entry| *entry < index);
             self.expanded.clear();
             self.list.reset(self.transcript.entries.len());
@@ -1263,7 +1250,6 @@ impl SessionView {
     pub(crate) fn update_placeholder(&mut self, cx: &mut Context<Self>) {
         let placeholder = match self.input_blocked() {
             Some(reason) => reason,
-            None if self.transcript.cloud.is_some() => "Describe a task for the cloud agent".to_string(),
             None => "Ask anything, @ to add context".to_string(),
         };
         self.composer.update(cx, |composer, cx| composer.set_placeholder(placeholder, cx));
@@ -1377,19 +1363,7 @@ impl SessionView {
         }
         // The built-in agent with no key for its provider sends nothing; the notice above the
         // composer says why (`isInputEnabled`).
-        if self.transcript.cloud.is_none() && self.provider_blocked(cx) {
-            return;
-        }
-        if self.transcript.cloud.is_some() && !self.is_running() {
-            match self.send_to_cloud(text, cx) {
-                Ok(()) => {
-                    self.composer.update(cx, |composer, cx| composer.take_text(cx));
-                    self.attachments.clear();
-                    self.input_notice = None;
-                }
-                Err(blocker) => self.input_notice = Some(blocker.into()),
-            }
-            cx.notify();
+        if self.provider_blocked(cx) {
             return;
         }
         self.composer.update(cx, |composer, cx| composer.take_text(cx));
@@ -1495,10 +1469,6 @@ impl SessionView {
         });
         if let Some(prompt) = prompt {
             self.offline_prompt = None;
-            if self.transcript.cloud.is_some() {
-                self.send(prompt.text, cx);
-                return;
-            }
             // The images go again too: the retried turn is the one that failed, not its text alone.
             let images = prompt
                 .images
@@ -1514,13 +1484,6 @@ impl SessionView {
     }
 
     pub fn send(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.transcript.cloud.is_some() {
-            if let Err(blocker) = self.send_to_cloud(text, cx) {
-                self.input_notice = Some(blocker.into());
-                cx.notify();
-            }
-            return;
-        }
         self.send_with(text, Vec::new(), cx);
     }
 
@@ -1675,7 +1638,6 @@ impl SessionView {
         self.transcript.entries = entries;
         self.list.splice(0..old, self.transcript.entries.len());
         self.markdown.borrow_mut().clear();
-        self.cloud_tool_calls.clear();
         self.executing_plans.clear();
         self.expanded.clear();
         // The built-in agent holds the history it started with; the next prompt starts it again.
@@ -1791,11 +1753,6 @@ impl SessionView {
             command.stop();
         }
         if !self.is_running() {
-            cx.notify();
-            return;
-        }
-        if self.cloud_poll.is_some() {
-            self.cancel_cloud_run(cx);
             cx.notify();
             return;
         }
@@ -2525,23 +2482,68 @@ impl SessionView {
         &self.environments
     }
 
-    /// Reads the environments again, after something that could have changed them: an
-    /// integration installed, a machine saved, a key added.
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn refresh_environments(&mut self, cx: &App) {
-        let environments = Self::sandbox_choices(cx);
-        if environments != self.environments {
-            self.environments = environments;
-        }
-    }
-
     /// Sends this session's commands to a provider, or back to this machine. Takes effect with
     /// the next command; one already running finishes where it started.
+    ///
+    /// A provider somewhere else is asked about first. Choosing one copies the workspace into
+    /// it, and a workspace leaving this machine is not something to do because a menu row was
+    /// clicked: the question says which files and how many bytes, and nothing is copied until it
+    /// is answered. Docker needs no question -- its container is on this computer.
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn set_sandbox_target(&mut self, target: Option<SandboxTarget>, cx: &mut Context<Self>) {
+    pub(crate) fn set_sandbox_target(&mut self, target: Option<SandboxTarget>, window: &mut Window, cx: &mut Context<Self>) {
         if self.transcript.sandbox == target {
             return;
         }
+        match target.as_ref().filter(|target| leaves_this_machine(&target.provider)) {
+            Some(leaving) => self.ask_before_sending(leaving.clone(), window, cx),
+            None => self.apply_chosen_sandbox(target, cx),
+        }
+    }
+
+    /// The question before the first copy, with the size of what would go. Counting the files
+    /// walks the workspace, so it is counted on a background thread and the dialog comes up when
+    /// the count is in.
+    #[cfg(not(target_family = "wasm"))]
+    fn ask_before_sending(&mut self, target: SandboxTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let provider = self.environments().iter().find(|choice| choice.id == target.provider).map(|choice| choice.name.clone()).unwrap_or_else(|| target.provider.clone());
+        let root = session_cwd(&self.info);
+        let project = root.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_else(|| root.display().to_string());
+        self.sandbox_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let counted = root.clone();
+            let (files, bytes) = cx.background_spawn(async move { acp::sandbox::workspace_summary(&counted) }).await;
+            this.update_in(cx, |this, window, cx| {
+                let chosen = target.clone();
+                let view = cx.weak_entity();
+                let dialog = ui::AlertDialog::confirm(
+                    format!("Copy {project} to {provider}?"),
+                    format!(
+                        "Athas copies the workspace there before every command: {} ({}) this time. Files Git ignores are left here.",
+                        crate::tool_groups::plural(files, "file"),
+                        crate::project_suggestions::format_file_size(bytes)
+                    ),
+                    ui::ConfirmOptions { confirm_label: "Copy and run there".into(), cancel_label: "Cancel".into(), destructive: false },
+                    move |_, cx| {
+                        view.update(cx, |this, cx| this.apply_chosen_sandbox(Some(chosen.clone()), cx)).ok();
+                    },
+                    cx,
+                );
+                let subscription = cx.subscribe_in(&dialog, window, |this, _, _: &gpui::DismissEvent, _, cx| {
+                    this.sandbox_confirm = None;
+                    cx.notify();
+                });
+                window.focus(&dialog.focus_handle(cx), cx);
+                this.sandbox_confirm = Some((dialog, subscription));
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Takes the choice: the sandbox is made and the workspace sent now, not at whatever moment
+    /// the agent happens to want a command.
+    #[cfg(not(target_family = "wasm"))]
+    fn apply_chosen_sandbox(&mut self, target: Option<SandboxTarget>, cx: &mut Context<Self>) {
+        self.sandbox_confirm = None;
         let cwd = session_cwd(&self.info);
         // Dropping the old runtime stops the sandbox it made; one the user picked is left alone.
         self.sandbox_runtime = target.as_ref().map(|target| {
@@ -2555,8 +2557,6 @@ impl SessionView {
         self.sandbox_error = None;
         self.schedule_save(cx);
         self.apply_sandbox_target(cx);
-        // Chosen means chosen: the sandbox is made and the workspace sent now, not at whatever
-        // moment the agent happens to want a command.
         if self.sandbox_runtime.is_some() {
             self.send_workspace(cx);
         }
@@ -3563,9 +3563,9 @@ impl SessionView {
         cx.notify();
     }
 
-    /// Where this session's commands run, as menu rows: this machine first, then the cloud when
-    /// the account has it, then the sandboxes and machines a provider offers. One menu, because
-    /// they all answer the one question the chip asks.
+    /// Where this session's commands run, as menu rows: this machine first, then the sandboxes
+    /// and machines a provider offers. One menu, because they all answer the one question the
+    /// chip asks.
     ///
     /// A hosted provider is a submenu: what runs a command is one of its sandboxes, so its own
     /// are inside it with "New sandbox" to make another. A machine of the user's is a row --
@@ -3573,33 +3573,18 @@ impl SessionView {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn sandbox_menu_entries(&self, cx: &mut Context<Self>) -> Vec<ui::MenuEntry> {
         let current = self.sandbox_target();
-        let cloud = self.transcript.cloud.is_some();
         let this = cx.entity();
         let mut entries: Vec<ui::MenuEntry> = Vec::new();
         let here = this.clone();
         entries.push(
             ui::MenuItem::new(local_machine_name())
                 .icon(ui::IconName::Laptop)
-                .checked(current.is_none() && !cloud)
-                .on_select(move |_, cx| {
-                    here.update(cx, |this, cx| {
-                        this.set_environment(false, cx);
-                        this.set_sandbox_target(None, cx);
-                    });
+                .checked(current.is_none())
+                .on_select(move |window, cx| {
+                    here.update(cx, |this, cx| this.set_sandbox_target(None, window, cx));
                 })
                 .into(),
         );
-        // Cloud is not a place on this computer and not a choice made here: a cloud chat starts
-        // from Cloud Agents. A session already running there keeps its rows, so what a run costs
-        // stays where the session says where it runs.
-        if self.transcript.cloud.is_some() {
-            entries.extend(self.cloud_menu_entries(cx));
-        }
-        // A cloud session runs nowhere on this computer, so the places on it are not choices
-        // until it comes back.
-        if cloud {
-            return entries;
-        }
         let (machines, hosted): (Vec<_>, Vec<_>) = self.environments().iter().cloned().partition(|choice| choice.machine);
         if !hosted.is_empty() {
             entries.push(ui::MenuEntry::Label("Sandboxes".into()));
@@ -3617,9 +3602,9 @@ impl SessionView {
                 inside.push(
                     ui::MenuItem::new(label)
                         .checked(picked)
-                        .on_select(move |_, cx| {
+                        .on_select(move |window, cx| {
                             let target = target.clone();
-                            chosen.update(cx, |this, cx| this.set_sandbox_target(Some(target), cx));
+                            chosen.update(cx, |this, cx| this.set_sandbox_target(Some(target), window, cx));
                         })
                         .into(),
                 );
@@ -3631,9 +3616,9 @@ impl SessionView {
                 ui::MenuItem::new("New sandbox")
                     .icon(ui::IconName::Plus)
                     .checked(picked_new)
-                    .on_select(move |_, cx| {
+                    .on_select(move |window, cx| {
                         let target = new_target.clone();
-                        fresh.update(cx, |this, cx| this.set_sandbox_target(Some(target), cx));
+                        fresh.update(cx, |this, cx| this.set_sandbox_target(Some(target), window, cx));
                     })
                     .into(),
             );
@@ -3663,9 +3648,9 @@ impl SessionView {
             let chosen = this.clone();
             let target = SandboxTarget { provider: choice.id.clone(), sandbox: None };
             let picked = Some(&target) == current.as_ref();
-            let mut item = ui::MenuItem::new(choice.name.clone()).icon(ui::IconName::Remote).checked(picked).on_select(move |_, cx| {
+            let mut item = ui::MenuItem::new(choice.name.clone()).icon(ui::IconName::Remote).checked(picked).on_select(move |window, cx| {
                 let target = target.clone();
-                chosen.update(cx, |this, cx| this.set_sandbox_target(Some(target), cx));
+                chosen.update(cx, |this, cx| this.set_sandbox_target(Some(target), window, cx));
             });
             if let Some(detail) = choice.detail.clone() {
                 item = item.trailing_text(detail);
@@ -3685,15 +3670,15 @@ impl SessionView {
     }
 
     /// The menu behind the Environment box's row and the composer's chip: everywhere this
-    /// session could run, the cloud among them.
+    /// session could run.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn deploy_environment_menu(&mut self, position: gpui::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let entries = self.sandbox_menu_entries(cx);
         self.open_menu = Some(OpenMenu::sized(
             "session-environment",
             entries,
-            // Wide enough for a row that carries a caption ("Cloud · Opens a pull request");
-            // auto-sizing it instead let one long caption set the width of every row.
+            // Wide enough for a row that carries a caption; auto-sizing it instead let one
+            // long caption set the width of every row.
             ui::MenuSize::Wide,
             position,
             gpui::Anchor::TopLeft,
@@ -3885,25 +3870,6 @@ impl SessionView {
     fn set_status(&mut self, status: SessionStatus, cx: &mut Context<Self>) {
         self.status = status;
         self.show_status(cx);
-    }
-
-    pub(crate) fn set_running_status(&mut self, cx: &mut Context<Self>) {
-        self.set_status(SessionStatus::Running, cx);
-        self.schedule_save(cx);
-    }
-
-    pub(crate) fn finish_cloud_status(&mut self, failed: bool, cx: &mut Context<Self>) {
-        self.set_status(if failed { SessionStatus::Failed } else { SessionStatus::Idle }, cx);
-        self.call_attention(if failed { crate::attention::AttentionKind::Error } else { crate::attention::AttentionKind::Complete }, cx);
-        self.schedule_save(cx);
-        if !failed && !self.queue.is_empty() {
-            let next = self.queue.remove(0);
-            if let Err(blocker) = self.send_to_cloud(next.text.clone(), cx) {
-                self.input_notice = Some(blocker.into());
-                self.queue.insert(0, next);
-            }
-        }
-        cx.notify();
     }
 
     pub(crate) fn show_status(&mut self, cx: &mut Context<Self>) {
@@ -4127,6 +4093,13 @@ fn has_visible_response(entries: &[Entry]) -> bool {
 #[cfg(not(target_family = "wasm"))]
 fn local_host(cwd: PathBuf, roots: Vec<PathBuf>) -> Arc<acp::host::LocalHost> {
     Arc::new(acp::host::LocalHost::new(cwd, roots))
+}
+
+/// Whether running in `provider` means the workspace leaves this computer. Docker's container
+/// is here, so nothing does; a hosted sandbox and somebody's build box are both somewhere else.
+#[cfg(not(target_family = "wasm"))]
+fn leaves_this_machine(provider: &str) -> bool {
+    !matches!(sandbox::providers::auth(provider), Some(sandbox::providers::Auth::None) | None)
 }
 
 /// What this computer is called in the places a session says where it is running.

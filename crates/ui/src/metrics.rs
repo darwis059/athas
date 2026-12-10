@@ -110,9 +110,10 @@ pub fn island_radius() -> Pixels { scale::px(10.) }
 /// Where a pane's first item starts from its island's edge.
 pub fn pane_inset() -> Pixels { scale::px(12.) }
 pub fn chrome_control() -> Pixels { scale::px(24.) }
-/// The activity bar's controls, and the bar's width: one trigger wide, no slack around it, so a
-/// rail icon measures the same as the list row beside it.
-pub fn rail_control() -> Pixels { scale::px(28.) }
+/// The activity bar's controls, and the bar's width: one trigger wide, no slack around it. The
+/// rail runs a step wider than a list row so its icons can carry the app's primary navigation at
+/// full size instead of reading as toolbar buttons.
+pub fn rail_control() -> Pixels { scale::px(32.) }
 pub fn chrome_hit_target() -> Pixels { scale::px(28.) }
 pub fn chrome_gap_tight() -> Pixels { scale::px(2.) }
 pub fn chrome_gap() -> Pixels { scale::px(4.) }
@@ -153,6 +154,10 @@ pub fn radius_md() -> Pixels { scale::px(6.) }
 pub fn radius_lg() -> Pixels { scale::px(8.) }
 /// A block of content rather than a control: a message bubble, a grouped panel.
 pub fn radius_xl() -> Pixels { scale::px(12.) }
+/// A field that is a surface of its own and holds its controls inside it: the chat composer.
+/// It rounds nearly to its own half-height, the way the system rounds a single-line field, so
+/// the buttons sitting in it read as set into a capsule rather than into a box.
+pub fn radius_2xl() -> Pixels { scale::px(18.) }
 /// What floats clear of the window: the command palette and the surfaces like it.
 pub fn overlay_radius() -> Pixels { scale::px(16.) }
 

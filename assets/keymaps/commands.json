@@ -70,20 +70,6 @@
   "icon": null
  },
  {
-  "id": "ai.openCloudAgents",
-  "title": "AI: Cloud Agents",
-  "category": "AI",
-  "description": "Start an agent session that runs in the cloud and opens a pull request",
-  "icon": "Cloud"
- },
- {
-  "id": "ai.openContinuousAgents",
-  "title": "AI: Continuous Agents",
-  "category": "AI",
-  "description": "Create and manage recurring workspace goals",
-  "icon": "ArrowsClockwise"
- },
- {
   "id": "ai.openCustomize",
   "title": "AI: Integrations",
   "category": "AI",
@@ -1573,13 +1559,6 @@
   "category": "View",
   "description": "Search across files in workspace",
   "icon": "Search"
- },
- {
-  "id": "workbench.showNotifications",
-  "title": "Show Notifications",
-  "category": "View",
-  "description": null,
-  "icon": null
  },
  {
   "id": "workbench.showOutline",
