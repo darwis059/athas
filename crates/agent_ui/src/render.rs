@@ -57,10 +57,29 @@ impl Render for SessionView {
         }
         let colors = cx.theme().colors.clone();
         let empty = self.transcript.entries.is_empty();
-        // A session taken over from the agent is still loading its history: the new-chat screen
-        // ("Where should we begin?", the suggestions, the recent prompts) would say the opposite
-        // of what is happening.
-        let body = if empty && self.replaying {
+        let body = if empty && let Some(error) = &self.history_error {
+            div()
+                .id("history-error")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(metrics::space_md())
+                .py(metrics::space_xl())
+                .child(div().flex_1())
+                .child(
+                    ui::EmptyState::new("Couldn’t load conversation")
+                        .icon(IconName::WarningCircle)
+                        .message(error.clone())
+                        .action(Button::new("retry-history", "Retry").on_click(cx.listener(|this, _, _, cx| this.retry_history(cx)))),
+                )
+                .when(self.auth_choices.is_some(), |body| body.children(self.render_composer_notice(cx)))
+                .child(div().flex_1())
+                .scrollbar_on(ui::FadePlane::Content, window, cx)
+                .into_any_element()
+        } else if empty && self.replaying {
             div()
                 .id("agent-loading")
                 .flex_1()
@@ -88,27 +107,47 @@ impl Render for SessionView {
                 .flex()
                 .flex_col()
                 .items_center()
-                .justify_center()
-                .px(px(24.))
+                .px(metrics::space_2xl())
+                .py(metrics::space_xl())
+                .child(div().flex_1())
                 .child(
                     div()
                         .w_full()
                         .max_w(px(680.))
+                        .flex_none()
                         .flex()
                         .flex_col()
-                        .gap(px(20.))
+                        .gap(metrics::space_xl())
                         .child(
                             div()
                                 .w_full()
-                                .text_center()
-                                .text_size(typography::text_lg())
-                                .font_weight(typography::SEMIBOLD)
-                                .child("Where should we begin?"),
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(metrics::space_md())
+                                .child(
+                                    div()
+                                        .text_size(typography::text_base() * 1.8)
+                                        .font_weight(typography::MEDIUM)
+                                        .text_color(colors.foreground.opacity(0.8))
+                                        .child("Welcome back"),
+                                )
+                                .child(
+                                    div()
+                                        .max_w_full()
+                                        .flex()
+                                        .items_center()
+                                        .pl(metrics::space_md())
+                                        .gap(metrics::space_sm())
+                                        .child(div().flex_none().text_size(typography::text_sm()).text_color(colors.muted_foreground).child("Choose folders"))
+                                        .child(self.project_picker(cx)),
+                                ),
                         )
                         .children(arriving("agent-state", self.render_agent_state(cx)))
-                        .child(self.render_composer(window, cx))
-                        .child(self.render_shortcuts(cx)),
+                        .child(self.render_composer(window, cx)),
                 )
+                .child(div().flex_1())
+                .scrollbar_on(ui::FadePlane::Content, window, cx)
                 .into_any_element()
         } else {
             self.anchor_room = self.last_drawn_entry().and_then(|last| self.anchor_min_height(last));
@@ -118,12 +157,20 @@ impl Render for SessionView {
                 .flex()
                 .flex_col()
                 .children(arriving("message-search", self.render_message_search(cx)))
-                .child(ui::with_scrollbar(
-                    list(self.list.clone(), cx.processor(|this, index: usize, window, cx| this.render_entry(index, window, cx)))
-                        .flex_1()
-                        .size_full(),
-                    ui::Scrollbar::list("transcript-scrollbar", &self.list),
-                ))
+                // Only the fades here: the bar itself hangs on the session's right edge (see
+                // `with_side_column`), away from the column and the composer.
+                .child(
+                    ui::faded_list_scroll(
+                        list(self.list.clone(), cx.processor(|this, index: usize, window, cx| this.render_entry(index, window, cx)))
+                            .flex_1()
+                            .size_full(),
+                        &self.list,
+                        ui::plane_color(ui::Plane::Content, cx),
+                    )
+                    .flex_1()
+                    .min_h_0()
+                    .children(self.jump_to_latest_button(cx)),
+                )
                 .child(
                     div()
                         .flex_none()
@@ -151,7 +198,7 @@ impl Render for SessionView {
                 )
                 .into_any_element()
         };
-        let body = self.with_side_column(body, window, cx);
+        let body = if empty { body } else { self.with_side_column(body, window, cx) };
         div()
             .id("agent-session")
             .group("agent-session")
@@ -191,7 +238,6 @@ impl Render for SessionView {
             .on_action(cx.listener(|this, _: &crate::review::RejectAllAgentChanges, _, cx| this.review_all(false, cx)))
             .on_action(cx.listener(|this, _: &crate::review::ReviewAgentChanges, _, cx| this.open_review(cx)))
             .on_action(cx.listener(|this, _: &crate::session_commands::OpenChatTranscript, _, cx| this.open_chat_transcript(cx)))
-            .on_action(cx.listener(|this, _: &crate::session_commands::ToggleFollowAgent, _, cx| this.toggle_follow_agent(cx)))
             .on_action(cx.listener(|this, _: &crate::session_commands::CycleAgentMode, _, cx| this.cycle_mode(cx)))
             .on_action(cx.listener(|this, _: &crate::session_commands::LogOutOfAgent, _, cx| this.log_out_of_agent(cx)))
             .on_action(cx.listener(|this, _: &crate::session_commands::RestartAgent, _, cx| this.restart_agent(cx)))
@@ -209,8 +255,12 @@ impl Render for SessionView {
             .child(self.render_session_drop_hint(cx))
             .children(self.render_effort_popover(cx))
             .children(self.render_quote_card(window, cx))
+            .children(self.render_image_preview(cx))
             .children(self.open_menu.as_ref().map(|menu| menu.render()))
             .children(self.render_sandbox_confirm(cx))
+            .children(self.tools.confirm.as_ref().map(|(dialog, _)| {
+                gpui::deferred(div().id("rerun-confirm-layer").absolute().inset_0().bg(colors.scrim).flex().items_center().justify_center().occlude().child(dialog.clone()))
+            }))
     }
 }
 
@@ -268,15 +318,113 @@ impl SessionView {
 }
 
 impl SessionView {
+    fn project_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let folders = self.selected_folders();
+        let label = match folders.first() {
+            None => "Select…".into(),
+            Some(path) => {
+                let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                if folders.len() == 1 { name.into_owned() } else { format!("{name} +{}", folders.len() - 1) }
+            }
+        };
+        picker_button("session-project", label, Some(IconName::Folder), false)
+            .tooltip(if folders.is_empty() { "Choose folders".into() } else { folders.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n") })
+            .on_click(cx.listener(|this, event, window, cx| this.show_project_menu(event, window, cx)))
+    }
+
+    fn show_project_menu(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.weak_entity();
+        let mut entries = Vec::new();
+        let selected = self.selected_folders();
+        let mut options = selected.clone();
+        for path in workbench_api::projects(cx).open.into_iter().map(PathBuf::from) {
+            if !options.contains(&path) {
+                options.push(path);
+            }
+        }
+        for path in options {
+            let checked = selected.contains(&path);
+            let mut next = selected.clone();
+            if checked {
+                next.retain(|p| p != &path);
+            } else {
+                next.push(path.clone());
+            }
+            let view = view.clone();
+            let label = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+            entries.push(MenuItem::new(label)
+                .icon(IconName::Folder)
+                .checked(checked)
+                .disabled(next.is_empty())
+                .tooltip(path.display().to_string())
+                .on_select(move |_, cx| {
+                    view.update(cx, |_, cx| cx.emit(crate::SessionViewEvent::ChooseProjects(next.clone()))).ok();
+                }).into());
+        }
+        if !entries.is_empty() {
+            entries.push(MenuEntry::Separator);
+        }
+        for (label, add) in [("Add folders…", true), ("Choose folders…", false)] {
+            if add && selected.is_empty() {
+                continue;
+            }
+            let view = view.clone();
+            entries.push(MenuItem::new(label).icon(if add { IconName::Plus } else { IconName::FolderOpen }).on_select(move |_, cx| {
+                let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: false, directories: true, multiple: true, prompt: Some(if add { "Add" } else { "Choose" }.into()),
+                });
+                let view = view.clone();
+                cx.spawn(async move |cx| {
+                    if let Ok(Ok(Some(paths))) = paths.await && !paths.is_empty() {
+                        view.update(cx, |session, cx| {
+                            let mut next = if add { session.selected_folders() } else { Vec::new() };
+                            for path in paths {
+                                if !next.contains(&path) {
+                                    next.push(path);
+                                }
+                            }
+                            cx.emit(crate::SessionViewEvent::ChooseProjects(next));
+                        }).ok();
+                    }
+                }).detach();
+            }).into());
+        }
+        self.show_menu("session-projects", entries, event, window, cx);
+    }
+
+    fn jump_to_latest_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let remaining = self.list.max_offset_for_scrollbar().y + self.list.scroll_px_offset_for_scrollbar().y;
+        if self.list.is_following_tail() || remaining <= metrics::space_xs() {
+            return None;
+        }
+        Some(
+            div()
+                .absolute()
+                .bottom(metrics::space_md())
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(
+                    Button::icon("conversation-end", IconName::ArrowDown)
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Large)
+                        .tooltip("Jump to latest message")
+                        .on_click(cx.listener(|this, _, _, cx| this.jump_to_latest(cx))),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_entry(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(entry) = self.transcript.entries.get(index).cloned() else { return div().into_any_element() };
         // A step of a group is drawn by the group's first entry, which also notes its text.
-        if self.folded_away(index) {
+        let run = self.activity_run_at(index);
+        if run.as_ref().is_some_and(|run| run.start != index) {
             return div().into_any_element();
         }
         // The runs of text this entry draws are noted as they are drawn, for the selection.
         self.forget_drawn_runs(index);
-        if let Some(run) = crate::tool_groups::run_at(&self.transcript.entries, index) {
+        if let Some(run) = run.clone() {
             for step in run {
                 self.forget_drawn_runs(step);
             }
@@ -298,22 +446,33 @@ impl SessionView {
         };
         let content = match entry {
             Entry::User(message) => self.render_user_message(index, &message, cx),
-            Entry::Agent(message) => self.render_agent_message(index, &message.text, window, cx),
-            Entry::Thought(_) | Entry::ToolCall(_) => {
-                match self.render_group_header(index, cx) {
+            Entry::Agent(message) if run.is_none() => self.render_agent_message(index, &message.text, window, cx),
+            // A step that starts a subagent is drawn on its own, not behind a run's summary:
+            // "Worked for 2s" is how another agent starting went unnoticed.
+            Entry::ToolCall(call) if run.is_none() => self.render_tool_call(index, &call, false, window, cx),
+            Entry::Agent(_) | Entry::Thought(_) | Entry::ToolCall(_) => {
+                match run {
                     // A group: its summary, and while open all its steps in one box that shows
                     // about eight rows and scrolls the rest. It follows the newest step while the
                     // agent works.
-                    Some(header) => {
+                    Some(run) => {
+                        let open = self.group_open(&run);
+                        let header = self.render_group_header(run.clone(), open, cx);
                         let fold = ("tool-group-fold", index);
-                        let amount = ui::disclosure_frame(fold, self.open_run_at(index).is_some(), window, cx);
-                        let steps: Vec<AnyElement> = self
-                            .run_for_header(index)
-                            .filter(|_| amount > 0.)
+                        let amount = ui::disclosure_frame(fold, open, window, cx);
+                        let steps: Vec<AnyElement> = (amount > 0.).then_some(run)
                             .into_iter()
                             .flatten()
                             .filter_map(|step| match self.transcript.entries.get(step) {
                                 Some(Entry::ToolCall(call)) => Some(self.render_tool_call(step, call, false, window, cx)),
+                                Some(Entry::Agent(message)) => {
+                                    let (text, _) = crate::follow_ups::extract(&message.text);
+                                    let blocks = self.markdown(step, &text);
+                                    let sel = self.selecting(cx);
+                                    Some(div().flex().flex_col().min_w_0().line_height(px(20.))
+                                        .children(render_blocks(&blocks, &SpanPath::entry(step).child(0), &sel, cx))
+                                        .into_any_element())
+                                }
                                 Some(Entry::Thought(thought)) => Some(self.render_thought(step, &thought.text, window, cx)),
                                 _ => None,
                             })
@@ -323,7 +482,6 @@ impl SessionView {
                                 .use_keyed_state(("tool-group-scroll", index), cx, |_, _| (gpui::ScrollHandle::new(), Rc::new(std::cell::Cell::new(0usize))))
                                 .read(cx)
                                 .clone();
-                            // Follow a new step while the turn runs; otherwise leave the scroll where the user put it.
                             if steps.len() > seen.get() {
                                 if self.is_running() && seen.get() > 0 {
                                     handle.scroll_to_bottom();
@@ -575,15 +733,26 @@ impl SessionView {
         let chips: Vec<AnyElement> = message
             .attachments
             .iter()
-            .map(|path| {
+            .enumerate()
+            .map(|(position, path)| {
                 let label = path.to_string_lossy();
-                let (icon, label) = match label.strip_prefix('@') {
-                    Some(session) => (IconName::ChatBubbleText, session.to_string()),
-                    None if label.starts_with('/') && !label[1..].contains('/') => (IconName::BookOpen, label.into_owned()),
-                    None if mentions::image_media_type(path).is_some() && !path.is_absolute() => (IconName::Image, label.into_owned()),
-                    None => (IconName::File, path.file_name().map_or_else(|| label.to_string(), |name| name.to_string_lossy().into_owned())),
+                // A session and a skill are not files; everything else is one the chip opens.
+                let (icon, label, file) = match label.strip_prefix('@') {
+                    Some(session) => (IconName::ChatBubbleText, session.to_string(), false),
+                    None if label.starts_with('/') && !label[1..].contains('/') => (IconName::BookOpen, label.into_owned(), false),
+                    None if mentions::image_media_type(path).is_some() && !path.is_absolute() => (IconName::Image, label.into_owned(), true),
+                    None => (IconName::File, path.file_name().map_or_else(|| label.to_string(), |name| name.to_string_lossy().into_owned()), true),
                 };
-                attachment_chip(icon, label, cx).into_any_element()
+                let chip = attachment_chip(icon, label.clone(), cx);
+                if !file {
+                    return chip.into_any_element();
+                }
+                let path = path.clone();
+                chip.id(SharedString::from(format!("prompt-attachment-{index}-{position}")))
+                    .cursor_pointer()
+                    .tooltip(ui::Tooltip::text(format!("Open {label}")))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_location(path.clone(), None, cx)))
+                    .into_any_element()
             })
             .collect();
         let thumbnails: Vec<AnyElement> = message
@@ -601,9 +770,13 @@ impl SessionView {
                         .rounded(metrics::radius_md())
                         .border_1()
                         .border_color(colors.border)
-                        .child(gpui::img(decoded).size_full().object_fit(gpui::ObjectFit::Cover))
+                        .child(gpui::img(decoded.clone()).size_full().object_fit(gpui::ObjectFit::Cover))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.open_image_preview(format!("Attached image {}", position + 1), decoded.clone(), cx)
+                        }))
                         .anchored_tooltip({
-                            let text: SharedString = format!("Attached image {}", position + 1).into();
+                            let text: SharedString = format!("Attached image {} — click to open", position + 1).into();
                             move || ui::Tooltip::new(text.clone())
                         })
                         .into_any_element(),
@@ -818,12 +991,6 @@ impl SessionView {
     }
 
     /// The row under a reply, on hover: Copy, Fork chat from here, and when it arrived.
-    ///
-    /// It used to belong to the *turn* and was drawn under whichever entry happened to end it —
-    /// an agent message, or an error notice — and only when the turn had text. An agent that
-    /// writes, runs a tool, then writes again makes one turn of several replies, so the row
-    /// appeared under the last of them and nowhere else, which read as it appearing at random.
-    /// Every reply carries its own row now, and each control means the same thing: this reply.
     fn render_reply_actions(&self, index: usize, colors: &theme::ThemeColors, cx: &mut Context<Self>) -> Option<AnyElement> {
         let text = self.reply_text(index);
         if text.is_empty() {
@@ -1022,22 +1189,28 @@ impl SessionView {
     fn render_tool_call(&self, index: usize, call: &ToolCall, capped: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use crate::tool_summary::Phase;
         let colors = cx.theme().colors.clone();
-        let expanded = self.is_expanded(&call.id, index);
+        let subagent = call.subagent();
+        let expanded = if subagent.is_some() {
+            matches!(&self.side_pane, Some(crate::changes_panel::SidePane::Subagent(id)) if id == &call.id)
+        } else {
+            self.is_expanded(&call.id, index)
+        };
         let body = self.tool_call_body(index, call, window, cx);
-        let has_body = !body.is_empty();
+        let has_body = subagent.is_some() || !body.is_empty();
         // A `!` command runs on its own, not with the agent's turn.
         let user_command = call.id.starts_with(crate::session_view::USER_COMMAND_PREFIX);
         let command_running = user_command && self.user_commands.contains_key(&call.id);
         let summary = crate::tool_summary::summarize(call, if user_command { command_running } else { self.is_running() }, self.info.cwd.as_deref());
         let waiting = call.status == ToolStatus::WaitingForPermission;
         let icon: AnyElement = match summary.phase {
+            _ if subagent.is_some() => crate::model_vendor::agent_mark(&self.info.agent, IconSize::Small.pixels(), colors.muted_foreground),
             Phase::Background => div().size(px(14.)).flex().items_center().justify_center().child(div().size(px(6.)).rounded_full().bg(colors.success)).into_any_element(),
             // The step is working: the arc turns, rather than a ring of dots standing still.
             Phase::Running if !waiting => busy_spinner(("tool-call", index), colors.muted_foreground),
             phase => {
                 let (icon, color) = match phase {
                     Phase::Running => (IconName::Key, colors.warning),
-                    Phase::Failed => (IconName::WarningCircle, colors.destructive),
+                    Phase::Failed if user_command => (IconName::WarningCircle, colors.destructive),
                     _ => (kind_icon(summary.kind), colors.subtle_foreground),
                 };
                 Icon::new(icon).size(IconSize::Small).color(color).into_any_element()
@@ -1045,7 +1218,7 @@ impl SessionView {
         };
         let caption = |text: String, color: Hsla| div().flex_none().text_size(typography::text_caption()).text_color(color).child(text).into_any_element();
         let status: Option<AnyElement> = match summary.phase {
-            Phase::Failed => Some(caption("Failed".into(), colors.destructive)),
+            Phase::Failed => Some(caption(call.exit_code.map_or_else(|| "Failed".into(), |code| format!("Exit {code}")), colors.subtle_foreground)),
             Phase::Declined => Some(caption("Declined".into(), colors.subtle_foreground)),
             Phase::Cancelled => Some(caption("Cancelled".into(), colors.subtle_foreground)),
             Phase::Running if waiting => Some(caption("Waiting for you".into(), colors.warning)),
@@ -1099,8 +1272,8 @@ impl SessionView {
         let can_open_diff = call.diffs().next().is_some();
         // A thought reads "Thought" with its first line; one on its own reads "Thought for 3s"
         // (`ThoughtRow`).
-        let thought = summary.kind == ToolKind::Think;
-        let lone_thought = thought && crate::tool_groups::run_at(&self.transcript.entries, index).is_none();
+        let thought = summary.kind == ToolKind::Think && subagent.is_none();
+        let lone_thought = thought && self.activity_run_at(index).is_none();
         let thought_text = call
             .content
             .iter()
@@ -1112,7 +1285,15 @@ impl SessionView {
                 let text = call.raw_output.as_ref().filter(|_| thought && call.content.is_empty()).map(crate::tool_summary::raw_output_text)?;
                 Some(text.trim().lines().next().unwrap_or_default().trim().to_string())
             });
-        let (verb, target) = if lone_thought {
+        // A step that starts a subagent read "Thought" with the adapter's internal metadata
+        // after it. It says which agent it started and what it was sent to do.
+        let (verb, target) = if let Some(subagent) = &subagent {
+            let target = subagent
+                .description
+                .clone()
+                .or_else(|| subagent.prompt.lines().find(|line| !line.trim().is_empty()).map(|line| line.trim().to_string()));
+            (format!("Subagent · {}", subagent.kind), target)
+        } else if lone_thought {
             (duration.as_ref().map_or_else(|| "Thought".to_string(), |duration| format!("Thought for {duration}")), None)
         } else if thought {
             ("Thought".to_string(), thought_text.filter(|line| !line.is_empty()))
@@ -1120,7 +1301,15 @@ impl SessionView {
             (summary.verb.clone(), summary.target.clone())
         };
         let duration = if lone_thought { None } else { duration };
+        // The step finishes the moment a background agent starts; the agent itself is still out
+        // there, and its answer goes back to the agent that sent it, not to this step.
+        let (status, duration) = match &subagent {
+            Some(_) if self.subagent_panel.completed.contains(&call.id) => (Some(caption("Done".into(), colors.subtle_foreground)), None),
+            Some(subagent) if subagent.background && call.status == ToolStatus::Completed => (Some(caption("Launched".into(), colors.subtle_foreground)), None),
+            _ => (status, duration),
+        };
         let running_text = summary.phase == Phase::Running && !waiting;
+        let is_agent = subagent.is_some();
         div()
             .w_full()
             .min_w_0()
@@ -1129,6 +1318,11 @@ impl SessionView {
             .child(
                 div()
                     .id(("tool-call", index))
+                    .when(is_agent, |row| {
+                        let name = format!("Open transcript for {}", target.as_deref().unwrap_or(&verb));
+                        row.role(gpui::Role::Button).aria_label(name.clone()).aria_expanded(expanded)
+                            .children(ui::inspect::mark(ui::inspect::Role::Button, || name.into()))
+                    })
                     .group("tool-row")
                     .flex()
                     .items_center()
@@ -1140,7 +1334,13 @@ impl SessionView {
                     .text_color(colors.muted_foreground)
                     .when(has_body, |this| {
                         this.hover(|style| style.text_color(colors.foreground))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_expanded(toggle_id.clone(), index, cx)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if is_agent {
+                                    this.toggle_subagent(&toggle_id, cx);
+                                } else {
+                                    this.toggle_expanded(toggle_id.clone(), index, cx);
+                                }
+                            }))
                     })
                     .child(icon)
                     .child(
@@ -1171,7 +1371,8 @@ impl SessionView {
                     )
                     .children(status)
                     .children(duration.map(|duration| div().flex_none().text_size(typography::text_caption()).text_color(colors.subtle_foreground).child(duration)))
-                    .when(has_body, |this| this.child(disclosure(("tool-call-fold", index), expanded && has_body, colors.subtle_foreground, window, cx)))
+                    .when(is_agent, |this| this.child(Icon::new(IconName::ChevronRight).size(IconSize::XSmall).color(colors.subtle_foreground)))
+                    .when(has_body && !is_agent, |this| this.child(disclosure(("tool-call-fold", index), expanded, colors.subtle_foreground, window, cx)))
                     .when(command_running || command_output.is_some(), |this| {
                         let call_id = call.id.clone();
                         this.child(
@@ -1228,7 +1429,7 @@ impl SessionView {
             )
             .children({
                 let key = ("tool-call-fold", index);
-                let amount = ui::disclosure_frame(key, expanded && has_body, window, cx);
+                let amount = ui::disclosure_frame(key, expanded && !body.is_empty(), window, cx);
                 // One height for every open step; longer output scrolls inside it.
                 let body = (amount > 0.).then(|| {
                     div()
@@ -1261,6 +1462,9 @@ impl SessionView {
         // "The prompt above the composer is the request": while a permission asks about this call,
         // its text, diffs, command and files show there, not a second time in the row.
         if self.permissions.iter().any(|permission| permission.tool_call_id == call.id) {
+            return body;
+        }
+        if call.is_subagent() {
             return body;
         }
         if let Some(command) = call.command()
@@ -1342,12 +1546,10 @@ impl SessionView {
                                 (None, Some(code)) => format!("Exited with code {code}"),
                                 (None, None) => "Exited".to_string(),
                             };
-                            let failed = exit.signal.is_some() || exit.code.is_some_and(|code| code != 0);
-                            let palette = colors(cx);
                             body.push(
                                 div()
                                     .text_size(typography::text_sm())
-                                    .text_color(if failed { palette.destructive } else { palette.subtle_foreground })
+                                    .text_color(colors(cx).subtle_foreground)
                                     .child(reason)
                                     .into_any_element(),
                             );
@@ -1604,7 +1806,7 @@ impl SessionView {
     fn render_agent_state(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let colors = colors(cx);
         match &self.agent {
-            AgentState::NotInstalled { name, .. } => Some(
+            AgentState::NotInstalled { title, hint, .. } => Some(
                 div()
                     .flex()
                     .items_center()
@@ -1620,8 +1822,8 @@ impl SessionView {
                             .flex_col()
                             .gap(px(2.))
                             .min_w_0()
-                            .child(div().font_weight(typography::MEDIUM).child(format!("{name} is not installed")))
-                            .child(div().text_color(colors.muted_foreground).child("Install it from Integrations, or pick another agent.")),
+                            .child(div().font_weight(typography::MEDIUM).child(title.clone()))
+                            .child(div().text_color(colors.muted_foreground).child(hint.clone())),
                     )
                     .child(div().flex_1())
                     .child(
@@ -1632,6 +1834,7 @@ impl SessionView {
                     )
                     .into_any_element(),
             ),
+            AgentState::Starting if self.is_new_session() => None,
             AgentState::Starting => Some(
                 div()
                     .flex()
@@ -2379,6 +2582,14 @@ impl SessionView {
         )
     }
 
+    /// The picture an attachment opens, when it is a pasted image: a chip of it is 16 pixels
+    /// wide, which is nothing to look at.
+    fn attachment_image(&self, attachment: &Attachment) -> Option<(String, std::sync::Arc<gpui::Image>)> {
+        let Attachment::Image { name, media_type, data } = attachment else { return None };
+        let image = self.thumbnail(&crate::thread::MessageImage { media_type: media_type.clone(), data: data.clone() })?;
+        Some((name.clone(), image))
+    }
+
     /// One attachment as a chip: what it is, and an × that takes it off. Files and tabs open on a
     /// click, as their chips do in a sent prompt.
     fn render_attachment_chip(
@@ -2422,7 +2633,10 @@ impl SessionView {
                             this.remove_attachments(&indices, cx);
                         })),
                 )
-                .when_some(open, |this, open| this.on_click(move |_: &ClickEvent, _, cx| open(cx)))
+                .when_some(open, |this, open| this.cursor_pointer().on_click(move |_: &ClickEvent, _, cx| open(cx)))
+                .when_some(self.attachment_image(attachment), |this, (name, image)| {
+                    this.cursor_pointer().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_image_preview(name.clone(), image.clone(), cx)))
+                })
                 .into_any_element(),
         )
     }
@@ -2474,7 +2688,10 @@ impl SessionView {
                             this.remove_attachments(&indices, cx);
                         })),
                 )
-                .when_some(open, |this, open| this.on_click(move |_: &ClickEvent, _, cx| open(cx)))
+                .when_some(open, |this, open| this.cursor_pointer().on_click(move |_: &ClickEvent, _, cx| open(cx)))
+                .when_some(self.attachment_image(attachment), |this, (name, image)| {
+                    this.cursor_pointer().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_image_preview(name.clone(), image.clone(), cx)))
+                })
                 .into_any_element(),
         )
     }
@@ -2504,12 +2721,11 @@ impl SessionView {
         let terminal_command = crate::user_command::composer_command(self.composer.read(cx).text()).map(str::to_string);
         let terminal_mode = terminal_command.is_some();
         let terminal_enabled = terminal_enabled(cx);
-        let has_content = has_text || !self.attachments.is_empty();
+        let has_content = self.pending_images.is_none() && (has_text || !self.attachments.is_empty());
         let send_button = |tooltip: &'static str, cx: &mut Context<Self>| {
             Button::icon("send-prompt", IconName::ArrowUp)
                 .variant(ButtonVariant::Accent)
                 .size(ButtonSize::Small)
-                .pill()
                 .disabled(!has_content)
                 .tooltip(tooltip)
                 .shortcut("↩")
@@ -2522,8 +2738,7 @@ impl SessionView {
                 Button::icon("send-prompt", IconName::Play)
                     .variant(ButtonVariant::Accent)
                     .size(ButtonSize::Small)
-                    .pill()
-                    .disabled(!terminal_enabled || terminal_command.as_deref().is_none_or(str::is_empty))
+                    .disabled(self.pending_images.is_some() || !terminal_enabled || terminal_command.as_deref().is_none_or(str::is_empty))
                     .tooltip("Run command")
                     .shortcut("↩")
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.submit(window, cx))),
@@ -2535,7 +2750,6 @@ impl SessionView {
                     Button::icon("interrupt-send", IconName::Bolt)
                         .variant(ButtonVariant::Ghost)
                         .size(ButtonSize::Small)
-                        .pill()
                         .tooltip("Interrupt and send now")
                         .shortcut("⌘↩")
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.submit_now(window, cx))),
@@ -2546,7 +2760,6 @@ impl SessionView {
                 Button::icon("stop-turn", IconName::Stop)
                     .variant(ButtonVariant::Default)
                     .size(ButtonSize::Small)
-                    .pill()
                     .tooltip("Stop generation")
                     .shortcut("⎋")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop(cx))),
@@ -2561,7 +2774,6 @@ impl SessionView {
             Button::icon("add-context", IconName::Plus)
                 .variant(ButtonVariant::Ghost)
                 .size(ButtonSize::Small)
-                .pill()
                 .tooltip("Add context")
                 .on_click(cx.listener(|this, event: &ClickEvent, window, cx| this.open_add_context_menu(event, window, cx)))
                 .into_any_element()
@@ -2580,7 +2792,6 @@ impl SessionView {
                 .variant(ButtonVariant::Ghost)
                 .tone(if listening { ButtonTone::Accent } else { ButtonTone::Default })
                 .size(ButtonSize::Small)
-                .pill()
                 .active(listening)
                 .disabled(!supported)
                 .tooltip(tooltip)
@@ -2636,6 +2847,9 @@ impl SessionView {
                                 .child(folder.unwrap_or_else(|| "Default directory".into())),
                         ),
                 )
+            })
+            .when(self.pending_images.is_some(), |this| {
+                this.child(ui::Spinner::new("prepare-image").label("Preparing image").show_label().compact())
             })
             .when_some(self.input_notice.clone(), |this, notice| {
                 this.child(div().text_size(typography::text_caption()).text_color(colors.warning).child(notice))
@@ -2714,10 +2928,15 @@ impl SessionView {
                     .children(arriving("queue", self.render_queue(cx)))
             })
             .child(composer_box)
-            // Under the box: the model and where its commands run. They say how the next prompt
-            // will be answered, which is not part of typing it.
             .when(!terminal_mode, |this| {
-                this.child(div().flex().flex_wrap().items_center().gap(px(2.)).px(px(2.)).children(self.render_pickers(cx)))
+                this.child(
+                    div().flex().items_center().gap(metrics::space_sm()).px(metrics::space_xs())
+                        .child(div().flex_1().min_w_0().flex().flex_wrap().items_center().gap(metrics::space_xs())
+                            .child(self.agent_picker(cx))
+                            .children(self.environment_picker(cx))
+                            .children(self.agent_update_button(cx)))
+                        .children(self.usage_button.as_ref().map(|render| render(cx))),
+                )
             })
             .into_any_element()
     }
@@ -2935,9 +3154,7 @@ impl SessionView {
     }
 
 
-    /// The composer toolbar: Add context, the agent menu, and where the session's commands run.
-    fn render_pickers(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut pickers: Vec<AnyElement> = Vec::new();
+    fn agent_picker(&self, cx: &mut Context<Self>) -> Button {
         // Reads as the model and its effort ("Opus 5.5 Medium"); the agent's mark leads it, and
         // before the agent offers a model it shows the agent's name.
         let option_of = |category| self.transcript.config_options.iter().find(|option| crate::chat_preferences::classify(option) == category && !option.choices.is_empty());
@@ -2954,6 +3171,7 @@ impl SessionView {
         let mut button = picker_button("agent-picker", label.clone(), None, true)
             .secondary_label(effort.unwrap_or_default())
             .leading(match &model_value {
+                _ if self.is_new_session() && matches!(self.agent, AgentState::Starting) => busy_spinner("agent-starting", colors(cx).muted_foreground),
                 Some(value) => ui::Icon::new(crate::model_vendor::model_icon(&self.info.agent, value))
                     .size(ui::IconSize::Custom(px(14.)))
                     .color(colors(cx).muted_foreground)
@@ -2966,12 +3184,70 @@ impl SessionView {
         if label != agent {
             button = button.tooltip(agent);
         }
-        pickers.push(button.into_any_element());
-        // Where this session's commands run, always, in one chip: there is no such thing as a
-        // prompt that runs nowhere, and this computer and a sandbox are two answers to the one
-        // question, not two questions.
+        button
+    }
+
+    fn agent_update_button(&mut self, cx: &mut Context<Self>) -> Option<Button> {
+        if builtin::is_builtin(&self.info.agent) || matches!(self.agent, AgentState::NotInstalled { .. }) {
+            return None;
+        }
+        let button = |name: &str, installed: Option<String>, latest: String| {
+            let versions = match installed {
+                Some(version) => format!("{version} → {latest}"),
+                None => latest,
+            };
+            Button::new("agent-update", format!("Update {name}"))
+                .size(ButtonSize::Small)
+                .tone(ButtonTone::Accent)
+                .leading_icon(IconName::Download)
+                .tooltip(versions)
+                .shrinkable()
+        };
+        if crate::codex::is_codex(&self.info.agent) {
+            if self.codex_update_checked.is_none_or(|at| at.elapsed() >= crate::codex::UPDATE_STALE) {
+                self.codex_update_checked = Some(web_time::Instant::now());
+                cx.spawn(async move |this, cx| {
+                    cx.background_spawn(async { crate::codex::check_update() }).await;
+                    this.update(cx, |_, cx| cx.notify()).ok();
+                })
+                .detach();
+            }
+            let update = crate::codex::update_available()?;
+            return Some(button(crate::codex::NAME, Some(update.installed), update.latest).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                workbench_api::run_in_terminal(cx, crate::codex::update_command(), this.info.cwd.clone());
+                let delay = cx.background_executor().timer(crate::codex::CATALOG_STALE);
+                cx.spawn(async move |this, cx| {
+                    delay.await;
+                    this.update(cx, |this, cx| {
+                        this.codex_update_checked = None;
+                        cx.notify();
+                    }).ok();
+                })
+                .detach();
+            })));
+        }
+        let id = crate::acp::agents::catalog_id(&self.info.agent);
+        let registry = crate::agent_registry::AgentRegistry::global(cx);
+        let state = registry.read(cx);
+        let crate::agent_registry::InstallState::Managed { version, update: Some(update) } = state.state(id) else {
+            return None;
+        };
+        let agent = state.agent(id)?;
+        if agent.unverified_download() || agent.install_issue(state.tools(), settings::get(cx)).is_some() {
+            return None;
+        }
+        let id = id.to_string();
+        Some(button(&self.agent_name(), version, update).disabled(state.operation(&id).is_some()).on_click(move |_, _, cx| {
+            registry.update(cx, |registry, cx| registry.install(&id, cx));
+        }))
+    }
+
+    fn environment_picker(&self, _cx: &mut Context<Self>) -> Option<Button> {
+        #[cfg(target_family = "wasm")]
+        return None;
         #[cfg(not(target_family = "wasm"))]
         {
+            let cx = _cx;
             let target = self.sandbox_target();
             let chosen = target.as_ref().and_then(|target| self.environments().iter().find(|choice| choice.id == target.provider));
             let ran = self.sandbox_commands_run();
@@ -2995,8 +3271,8 @@ impl SessionView {
             };
             // The provider's own mark where the cube would be, so the chip looks like the place
             // it names; the cube is for a provider that ships no icon.
-            let leading: AnyElement = match chosen.and_then(|choice| choice.icon.clone()) {
-                Some(path) => gpui::img(path).size(px(14.)).into_any_element(),
+            let leading: AnyElement = match chosen.and_then(|choice| choice.icon.as_ref()) {
+                Some(icon) => icon.render(IconSize::Small.pixels(), cx.theme().colors.foreground),
                 None => Icon::new(match chosen {
                     Some(choice) if choice.machine => IconName::Remote,
                     Some(_) => IconName::Cube,
@@ -3006,18 +3282,15 @@ impl SessionView {
                 .color(colors(cx).muted_foreground)
                 .into_any_element(),
             };
-            pickers.push(
-                picker_button("sandbox-picker", label, None, true)
+            Some(
+                picker_button("sandbox-picker", label, None, !self.is_new_session())
                     .leading(leading)
                     .tooltip(tooltip)
                     .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                         this.deploy_environment_menu(event.position(), window, cx)
-                    }))
-                    .into_any_element(),
-            );
+                    })),
+            )
         }
-        // Mode, model, effort and the agent's other settings live in the agent menu.
-        pickers
     }
 
     /// The agent picker's providers (`composer-agent-selector.tsx`): Athas on its credit, then
@@ -3041,8 +3314,7 @@ impl SessionView {
         let mut entries = vec![MenuEntry::Item(athas)];
         let secrets: &dyn ai_providers::SecretStore =
             if std::env::var_os("ATHAS_AGENT_FIXTURE").is_some() { &ai_providers::MemorySecrets::default() } else { &crate::ai_settings::KeychainRef };
-        let connected: Vec<&catalog::Provider> = catalog::PROVIDERS
-            .iter()
+        let connected: Vec<&catalog::Provider> = crate::intelligence::providers()
             .filter(|provider| provider.id != catalog::ATHAS && provider.requires_api_key && ai_providers::secrets::api_key(secrets, provider).is_some())
             .collect();
         if !connected.is_empty() {
@@ -3067,12 +3339,17 @@ impl SessionView {
         entries
     }
 
-    /// A config option's menu rows (`config-{id}`), and whether it is a model list long enough to
-    /// search; a Codex model menu ends with its loading or error rows.
+    /// A config option's menu rows (`config-{id}`), and whether it is a model list
+    /// with search; a Codex model menu ends with its loading or error rows.
     pub(crate) fn config_option_entries(&mut self, id: &str, cx: &mut Context<Self>) -> Option<(Vec<MenuEntry>, bool)> {
-        let option = self.transcript.config_options.iter().find(|option| option.id == id)?.clone();
+        let mut option = self.transcript.config_options.iter().find(|option| option.id == id)?.clone();
         let view = cx.entity();
-        let model_option = option.category.as_deref() == Some("model");
+        let model_option = crate::chat_preferences::classify(&option) == crate::chat_preferences::OptionCategory::Model;
+        if model_option && crate::codex::is_codex(&self.info.agent)
+            && let Some(choice) = option.choices.iter_mut().find(|choice| choice.value == "default")
+        {
+            choice.name.push_str(" (Default)");
+        }
         let status_rows = if model_option { self.codex_model_status_rows(cx) } else { Vec::new() };
         if model_option && crate::model_vendor::is_long(option.choices.len()) {
             let ids: Vec<String> = option.choices.iter().map(|choice| choice.value.clone()).collect();
@@ -3111,7 +3388,7 @@ impl SessionView {
             ));
         }
         entries.extend(status_rows);
-        Some((entries, false))
+        Some((entries, model_option))
     }
 
     /// An open model menu shows the list (or the read's state) that just arrived.
@@ -3378,13 +3655,13 @@ fn render_notice(kind: NoticeKind, text: &str, path: SpanPath, sel: &Selecting, 
 }
 
 /// A run of plain text the mouse can select, as the transcript's runs all are.
-fn selectable_text(text: &str, path: SpanPath, sel: &Selecting, cx: &mut Context<SessionView>) -> gpui::Div {
+pub(crate) fn selectable_text(text: &str, path: SpanPath, sel: &Selecting, cx: &mut Context<SessionView>) -> gpui::Div {
     let styled = StyledText::new(text.to_string()).with_highlights(sel.highlights(&path, text, Vec::new()));
     let layout = styled.layout().clone();
     crate::selection::draggable(div().min_w_0(), path, layout, cx).child(styled)
 }
 
-fn code_box(text: &str, path: SpanPath, sel: &Selecting, cx: &mut Context<SessionView>) -> AnyElement {
+pub(crate) fn code_box(text: &str, path: SpanPath, sel: &Selecting, cx: &mut Context<SessionView>) -> AnyElement {
     let colors = colors(cx);
     div()
         .w_full()
@@ -3451,13 +3728,11 @@ fn last_lines(text: &str, limit: usize) -> String {
     format!("… {} earlier lines\n{}", lines.len() - limit, lines[lines.len() - limit..].join("\n"))
 }
 
-fn display_path(path: &std::path::Path, root: Option<&std::path::Path>) -> String {
-    root.and_then(|root| path.strip_prefix(root).ok()).unwrap_or(path).display().to_string()
-}
+use util::format::display_path;
 
 /// Draws Markdown blocks. `path` keeps element ids unique across the transcript and places
 /// each run of text in the selection (`selection::SpanPath`).
-fn render_blocks(blocks: &[Block], path: &SpanPath, sel: &Selecting, cx: &mut Context<SessionView>) -> Vec<AnyElement> {
+pub(crate) fn render_blocks(blocks: &[Block], path: &SpanPath, sel: &Selecting, cx: &mut Context<SessionView>) -> Vec<AnyElement> {
     blocks.iter().enumerate().map(|(index, block)| render_block(block, &path.child(index), sel, cx)).collect()
 }
 
@@ -3959,7 +4234,10 @@ pub(crate) fn code_line_spans(language: Option<&str>, code: &str) -> LineSpans {
 impl SessionView {
     /// The agent picker's choices: Athas Agent and the agents this machine can run. Installing
     /// more is Integrations' job, which the last row opens.
-    pub(crate) fn agent_choice_entries(&mut self, cx: &mut Context<Self>) -> Vec<MenuEntry> {
+    /// The agents a session can run. `hand_off` is for a conversation that has already started:
+    /// picking one there hands the work over to it in a new session instead of changing this
+    /// one's agent, which cannot be done once it has a history.
+    pub(crate) fn agent_choice_entries(&mut self, hand_off: bool, cx: &mut Context<Self>) -> Vec<MenuEntry> {
         let current = if builtin::is_builtin(&self.info.agent) {
             builtin::AGENT_ID.to_string()
         } else if crate::codex::is_codex(&self.info.agent) {
@@ -3975,20 +4253,31 @@ impl SessionView {
         if !choices.contains(&current) {
             choices.push(current.clone());
         }
-        let mut entries = vec![MenuEntry::Label("Agents".into())];
-        entries.extend(choices.into_iter().map(|id| {
-            let view = cx.entity();
-            let item = if id == crate::codex::AGENT_ID {
-                MenuItem::new(crate::codex::NAME).icon(IconName::BrandOpenai)
-            } else if id == builtin::AGENT_ID {
-                crate::model_vendor::agent_menu_item(MenuItem::new(builtin::NAME), builtin::AGENT_ID)
-            } else {
-                crate::model_vendor::agent_menu_item(MenuItem::new(agents::display_name(&id)), &id)
-            };
-            MenuEntry::Item(item.checked(current == id).on_select(move |_, cx| {
-                view.update(cx, |this, cx| this.set_agent(id.clone(), cx));
-            }))
-        }));
+        let mut entries: Vec<MenuEntry> = choices
+            .into_iter()
+            .map(|id| {
+                let view = cx.entity();
+                let item = if id == crate::codex::AGENT_ID {
+                    MenuItem::new(crate::codex::NAME).icon(IconName::BrandOpenai)
+                } else if id == builtin::AGENT_ID {
+                    crate::model_vendor::agent_menu_item(MenuItem::new(builtin::NAME), builtin::AGENT_ID)
+                } else {
+                    crate::model_vendor::agent_menu_item(MenuItem::new(agents::display_name(&id)), &id)
+                };
+                let item = item.checked(current == id);
+                // The session's own agent is where the conversation already is: nothing to
+                // hand over to.
+                if hand_off && current == id {
+                    return MenuEntry::Item(item.disabled(true));
+                }
+                MenuEntry::Item(item.on_select(move |window, cx| {
+                    view.update(cx, |this, cx| if hand_off { this.hand_off_to(&id, window, cx) } else { this.set_agent(id.clone(), cx) });
+                }))
+            })
+            .collect();
+        if hand_off {
+            entries.insert(0, MenuEntry::Label("Hand this work to".into()));
+        }
         entries.push(MenuEntry::Item(MenuItem::new("More agents…").icon(IconName::Plus).on_select(|_, cx| crate::open_agent_integrations(cx))));
         entries
     }

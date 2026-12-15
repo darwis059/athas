@@ -80,7 +80,7 @@ fn theme_lookup(cx: &App) -> impl Fn(&str) -> Option<String> + use<> {
 fn scan(cx: &App) -> Vec<Source> {
     let lookup = theme_lookup(cx);
     let current = settings::saved(cx).clone();
-    let ids = command_ids();
+    let ids = command_ids(cx);
     let projects = project::ide_recents::importable_ide_projects();
     Editor::ALL
         .iter()
@@ -127,7 +127,6 @@ fn label_for(key: &str) -> String {
             "autoThemeLight" => "Light Theme".into(),
             "autoThemeDark" => "Dark Theme".into(),
             "syncSystemTheme" => "Follow System Appearance".into(),
-            "windowTransparency" => "Interface Style".into(),
             other => other.to_string(),
         })
 }

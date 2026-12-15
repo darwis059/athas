@@ -1,5 +1,4 @@
-//! ACP agents the user can install: the agents Athas's extension catalog contributes, merged with
-//! the public ACP Registry (https://agentclientprotocol.com/registry), installed into
+//! ACP agents from the Athas extension catalog, installed into
 //! `<data dir>/dev.athas.gpui/agents/` with the Node.js package manager the user already has (npm
 //! or bun); when neither is there, Athas's managed Node.js (`runtime`, downloaded into
 //! `<data dir>/runtimes` as the language tools' is) installs and runs npm agents.
@@ -21,23 +20,31 @@ pub mod binary {
 
     pub type Download = fn(&str, &Path) -> Result<(), String>;
 
-    pub fn registry_platform() -> Option<&'static str> {
-        None
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Expected<'a> {
+        pub published: Option<&'a str>,
+        pub pinned: Option<&'a str>,
+    }
+
+    pub struct Build {
+        pub dir: String,
+        pub executable: PathBuf,
+        pub sha256: Option<String>,
     }
 
     pub fn manifest_platform() -> Option<&'static str> {
         None
     }
 
-    pub fn checked_sha256(sha256: Option<&str>) -> Result<String, String> {
-        sha256.map(str::to_ascii_lowercase).ok_or_else(|| "The registry publishes no checksum for this platform's build".into())
+    pub fn checked_sha256(sha256: Option<&str>) -> Result<Option<String>, String> {
+        Ok(sha256.map(str::to_ascii_lowercase))
     }
 
     pub fn download_https(_: &str, _: &Path) -> Result<(), String> {
         Err("Agents are not installed in the browser".into())
     }
 
-    pub fn install(_: Download, _: &Path, _: &str, _: &str, _: Option<&str>, _: &str) -> Result<(String, PathBuf), String> {
+    pub fn install(_: Download, _: &Path, _: &str, _: &str, _: Expected<'_>, _: &str) -> Result<Build, String> {
         Err("Agents are not installed in the browser".into())
     }
 
@@ -57,14 +64,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use store::{AgentRegistry, Operation, new_chat_agents};
-use binary::{manifest_platform, registry_platform};
+use binary::manifest_platform;
 
-pub const REGISTRY_URL: &str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
-/// How long a downloaded registry is used before it is fetched again.
+/// How long to reuse package version checks.
 pub const REFRESH_SECS: u64 = 60 * 60;
-/// Registry ids that Athas's manifests name differently.
-const ATHAS_AGENT_IDS: &[(&str, &str)] = &[("gemini", "gemini-cli"), ("kimi", "kimi-cli")];
-
 /// How an agent installs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -100,8 +103,6 @@ pub struct InstallSpec {
     /// The build to download, for binary installs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive: Option<String>,
-    /// The build's SHA-256 (lowercase hex), checked before it is unpacked; the registry always
-    /// gives one, extension manifests (whose catalog is itself checksummed) do not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
 }
@@ -110,27 +111,43 @@ pub struct InstallSpec {
 pub enum Source {
     /// Athas's extension catalog.
     Extension,
-    /// Only the ACP Registry lists it.
-    Registry,
+    Local,
 }
 
 /// An agent the catalog offers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CatalogAgent {
+    pub extension_id: Option<String>,
     pub id: String,
     pub name: String,
     pub description: Option<String>,
     pub source: Source,
-    /// The program on `PATH` that counts as installed for catalog agents.
-    pub binary: Option<String>,
     pub install: Option<InstallSpec>,
     /// Why this machine cannot install it, if it cannot.
     pub unavailable: Option<String>,
 }
 
 impl CatalogAgent {
+    pub fn install_issue(&self, tools: &Tools, settings: &settings::Settings) -> Option<String> {
+        if self.extension_id.as_ref().is_some_and(|id| !extensions::allowed_by_policy(id, settings)) {
+            return Some("Blocked by your organization's extension allowlist".into());
+        }
+        if let Some(reason) = &self.unavailable {
+            return Some(reason.clone());
+        }
+        let Some(spec) = &self.install else { return Some("No installer for this platform".into()) };
+        tools.missing_for(&spec.runtime).map(|missing| format!("{missing} to install"))
+    }
+
     pub fn available_version(&self) -> Option<&str> {
         self.install.as_ref().and_then(|install| install.version.as_deref())
+    }
+
+    /// Whether installing it downloads a build nobody publishes a checksum for. Athas pins the
+    /// hash of what it downloads and refuses any later build at that address that differs, but
+    /// the first download is taken on trust, so it asks before taking it.
+    pub fn unverified_download(&self) -> bool {
+        self.install.as_ref().is_some_and(|install| install.runtime == Runtime::Binary && install.archive.is_some() && install.sha256.is_none())
     }
 }
 
@@ -170,14 +187,7 @@ pub fn agents_dir() -> Option<PathBuf> {
     }
 }
 
-/// Splits `@scope/name@1.2.3` into name and version.
-pub fn split_npm_spec(spec: &str) -> (&str, Option<&str>) {
-    let from = usize::from(spec.starts_with('@'));
-    match spec[from..].find('@') {
-        Some(index) => (&spec[..index + from], Some(&spec[index + from + 1..])),
-        None => (spec, None),
-    }
-}
+pub use extensions::split_npm_spec;
 
 /// npm package names: optional `@scope/`, lowercase URL-safe characters, never starting with
 /// `.`, `_` or `-` (so a name cannot pass as a flag).
@@ -205,13 +215,15 @@ pub fn is_valid_agent_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && !id.starts_with('.') && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
 }
 
-fn install_from_manifest(install: &Value, binary: &str) -> (Option<InstallSpec>, Option<String>) {
+fn install_from_manifest(agent: &extensions::AgentContribution) -> (Option<InstallSpec>, Option<String>) {
+    let Some(install) = &agent.install else { return (None, None) };
+    let binary = agent.binary_name.as_str();
+    let version = agent.install_version().map(str::to_owned);
     let runtime = install.get("runtime").and_then(Value::as_str).unwrap_or_default();
     let package = install.get("package").and_then(Value::as_str).unwrap_or_default();
     match runtime {
         "node" => {
-            let (name, pinned) = split_npm_spec(package);
-            let version = pinned.or_else(|| install.get("version").and_then(Value::as_str)).map(str::to_string);
+            let name = split_npm_spec(package).0;
             if !is_valid_npm_name(name) {
                 return (None, Some(format!("The package {package:?} is not valid")));
             }
@@ -237,7 +249,7 @@ fn install_from_manifest(install: &Value, binary: &str) -> (Option<InstallSpec>,
             let spec = InstallSpec {
                 runtime: Runtime::Binary,
                 package: package.to_string(),
-                version: install.get("version").and_then(Value::as_str).map(str::to_string),
+                version,
                 range: None,
                 command,
                 args: Vec::new(),
@@ -257,178 +269,24 @@ pub fn from_extensions(agents: &[(String, extensions::AgentContribution)]) -> Ve
     agents
         .iter()
         .filter(|(_, agent)| is_valid_agent_id(&agent.id))
-        .map(|(_, agent)| {
-            let (install, unavailable) = agent.install.as_ref().map(|install| install_from_manifest(install, &agent.binary_name)).unwrap_or((None, None));
+        .map(|(extension_id, agent)| {
+            let (install, unavailable) = install_from_manifest(agent);
             let install = install.map(|mut install| {
-                install.args = agent.args.clone();
+                install.args = crate::acp::agents::launch_args(agent, manifest_platform());
                 install.env = agent.env_vars.clone();
                 install
             });
             CatalogAgent {
+                extension_id: Some(extension_id.clone()),
                 id: agent.id.clone(),
                 name: agent.name.clone(),
                 description: agent.description.clone(),
                 source: Source::Extension,
-                binary: Some(agent.binary_name.clone()),
                 install,
                 unavailable,
             }
         })
         .collect()
-}
-
-#[derive(Debug, Deserialize)]
-struct RegistryAgent {
-    id: String,
-    name: String,
-    version: String,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    distribution: Distribution,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct Distribution {
-    #[serde(default)]
-    binary: BTreeMap<String, BinaryTarget>,
-    #[serde(default)]
-    npx: Option<PackageDistribution>,
-    #[serde(default)]
-    uvx: Option<PackageDistribution>,
-}
-
-#[derive(Debug, Deserialize)]
-struct BinaryTarget {
-    archive: String,
-    #[serde(default)]
-    sha256: Option<String>,
-    cmd: String,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    env: BTreeMap<String, String>,
-}
-
-/// A checksummed HTTPS build for this platform, or why there is none.
-fn binary_install(agent: &RegistryAgent) -> Option<Result<InstallSpec, String>> {
-    let target = registry_platform().and_then(|platform| agent.distribution.binary.get(platform))?;
-    if !target.archive.starts_with("https://") {
-        return Some(Err("The registry build is not served over HTTPS".into()));
-    }
-    Some(binary::checked_sha256(target.sha256.as_deref()).map(|sha256| InstallSpec {
-        runtime: Runtime::Binary,
-        package: agent.id.clone(),
-        version: Some(agent.version.clone()),
-        range: None,
-        command: target.cmd.clone(),
-        args: target.args.clone(),
-        env: target.env.clone(),
-        archive: Some(target.archive.clone()),
-        sha256: Some(sha256),
-    }))
-}
-
-#[derive(Debug, Deserialize)]
-struct PackageDistribution {
-    package: String,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    env: BTreeMap<String, String>,
-}
-
-/// The agents in a `registry.json`; entries that do not parse or have unsafe ids are skipped.
-pub fn parse_registry(body: &str) -> Result<Vec<CatalogAgent>, String> {
-    #[derive(Deserialize)]
-    struct Raw {
-        #[serde(default)]
-        agents: Vec<Value>,
-    }
-    let raw: Raw = serde_json::from_str(body).map_err(|error| format!("Invalid ACP registry: {error}"))?;
-    Ok(raw
-        .agents
-        .into_iter()
-        .filter_map(|value| serde_json::from_value::<RegistryAgent>(value).ok())
-        .filter(|agent| is_valid_agent_id(&agent.id))
-        .map(|agent| {
-            let id = ATHAS_AGENT_IDS.iter().find(|(registry, _)| *registry == agent.id).map_or(agent.id.clone(), |(_, athas)| athas.to_string());
-            let binary = binary_install(&agent);
-            let binary_problem = binary.as_ref().and_then(|result| result.as_ref().err().cloned());
-            let (install, unavailable) = if let Some(Ok(spec)) = binary {
-                (Some(spec), None)
-            } else if let Some(npx) = &agent.distribution.npx {
-                let (name, pinned) = split_npm_spec(&npx.package);
-                let version = pinned.unwrap_or(&agent.version);
-                if !is_valid_npm_name(name) || !is_exact_version(version) {
-                    (None, Some(format!("The registry package {:?} is not pinned to an exact version", npx.package)))
-                } else {
-                    let command = name.rsplit('/').next().unwrap_or(name).to_string();
-                    let spec = InstallSpec {
-                        runtime: Runtime::Node,
-                        package: name.to_string(),
-                        version: Some(version.to_string()),
-                        // The ACP Registry's pin is part of what it publishes: it stays exact.
-                        range: None,
-                        command,
-                        args: npx.args.clone(),
-                        env: npx.env.clone(),
-                        archive: None,
-                        sha256: None,
-                    };
-                    (Some(spec), None)
-                }
-            } else if let Some(uvx) = &agent.distribution.uvx {
-                let valid = !uvx.package.is_empty()
-                    && !uvx.package.starts_with('-')
-                    && uvx.package.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '[' | ']' | ',' | '=' | '<' | '>' | '!' | '~' | '@'));
-                if valid {
-                    let spec = InstallSpec {
-                        runtime: Runtime::Uvx,
-                        package: uvx.package.clone(),
-                        version: Some(agent.version.clone()),
-                        range: None,
-                        command: "uvx".into(),
-                        args: uvx.args.clone(),
-                        env: uvx.env.clone(),
-                        archive: None,
-                        sha256: None,
-                    };
-                    (Some(spec), None)
-                } else {
-                    (None, Some(format!("The registry package {:?} is not valid", uvx.package)))
-                }
-            } else if let Some(problem) = binary_problem {
-                (None, Some(problem))
-            } else if !agent.distribution.binary.is_empty() {
-                (None, Some("The registry has no build for this platform".to_string()))
-            } else {
-                (None, Some("The registry lists no distribution this app can install".to_string()))
-            };
-            CatalogAgent { id, name: agent.name, description: agent.description, source: Source::Registry, binary: None, install, unavailable }
-        })
-        .collect())
-}
-
-/// The catalog with the registry merged in: a catalog agent the registry can install takes the
-/// registry's newer install; registry-only agents are added after.
-pub fn merge(mut catalog: Vec<CatalogAgent>, registry: Vec<CatalogAgent>) -> Vec<CatalogAgent> {
-    for agent in registry {
-        match catalog.iter_mut().find(|known| known.id == agent.id) {
-            Some(known) => {
-                if let Some(mut install) = agent.install {
-                    // The manifest knows the package's program; the registry only its package.
-                    if let Some(own) = known.install.as_ref().filter(|own| own.runtime == install.runtime) {
-                        install.command = own.command.clone();
-                    }
-                    known.install = Some(install);
-                    known.unavailable = None;
-                }
-            }
-            None => catalog.push(agent),
-        }
-    }
-    catalog
 }
 
 /// The installs on this machine.
@@ -474,14 +332,15 @@ impl Installs {
                 .map(str::to_string);
             return InstallState::Managed { version: installed.spec.version, update };
         }
-        if let Some(found) = agent.binary.as_deref().and_then(|binary| crate::acp::agents::find_on_path(binary, search_path)) {
-            return InstallState::External(found);
-        }
-        // The Tauri app's install, which sessions run too.
         #[cfg(not(target_family = "wasm"))]
-        if let Some(launcher) = crate::acp::agents::athas_data_dirs().iter().find_map(|dir| crate::acp::agents::managed_launcher(dir, &agent.id)) {
-            return InstallState::External(launcher);
+        {
+            use crate::acp::agents::{ExternalProgram, external_program};
+            if let Some(ExternalProgram::Launcher(path) | ExternalProgram::Path(path, _)) = external_program(&agent.id, search_path) {
+                return InstallState::External(path);
+            }
         }
+        #[cfg(target_family = "wasm")]
+        let _ = search_path;
         InstallState::NotInstalled
     }
 
@@ -569,9 +428,19 @@ impl Installs {
             Runtime::Binary => {
                 let archive = spec.archive.clone().ok_or_else(|| format!("{} has no download for this platform", agent.name))?;
                 let version = spec.version.clone().unwrap_or_else(|| "latest".into());
-                let (version_dir, executable) = binary::install(self.download, &package_dir, &version, &archive, spec.sha256.as_deref(), &spec.command)?;
-                binary::remove_stale_versions(&package_dir, &[&version_dir, "install.json"]);
-                executable
+                // Trust on first use: with no published checksum, what the last install of this
+                // same address recorded is what this one must match. A build that changed under
+                // a URL Athas already installed from is refused rather than quietly taken.
+                let pinned = self
+                    .installed(&agent.id)
+                    .filter(|installed| installed.spec.archive.as_deref() == Some(archive.as_str()))
+                    .and_then(|installed| installed.spec.sha256);
+                let expected = binary::Expected { published: spec.sha256.as_deref(), pinned: pinned.as_deref() };
+                let build = binary::install(self.download, &package_dir, &version, &archive, expected, &spec.command)?;
+                binary::remove_stale_versions(&package_dir, &[&build.dir, "install.json"]);
+                // `install.json` carries the pin: the hash of the build that is now in place.
+                spec.sha256 = build.sha256.or(spec.sha256);
+                build.executable
             }
         };
         let installed = Installed { spec, runner };
@@ -589,8 +458,14 @@ impl Installs {
         let script = match installed.spec.runtime {
             Runtime::Node => {
                 let program = self.package_dir(id).join("node_modules").join(".bin").join(&installed.spec.command);
-                let entry = std::fs::canonicalize(&program).unwrap_or(program);
-                format!("#!/bin/sh\nexec {} {} \"$@\"\n", quote(&installed.runner), quote(&entry))
+                // npm can replace a JS shim with a native executable during postinstall.
+                if cfg!(unix) && installed.runner.file_name().is_some_and(|name| name == "node") {
+                    let bin = installed.runner.parent().unwrap();
+                    format!("#!/bin/sh\nexport PATH={}:\"$PATH\"\nexec {} \"$@\"\n", quote(bin), quote(&program))
+                } else {
+                    let entry = std::fs::canonicalize(&program).unwrap_or(program);
+                    format!("#!/bin/sh\nexec {} {} \"$@\"\n", quote(&installed.runner), quote(&entry))
+                }
             }
             Runtime::Uvx => {
                 let package = match &installed.spec.version {
@@ -864,13 +739,27 @@ pub fn managed_command(id: &str) -> Option<crate::acp::agents::AgentCommand> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn official_agents_have_unique_ids_and_runnable_install_specs() {
+        let mut ids = std::collections::HashSet::new();
+        for agent in crate::acp::agents::known_agents() {
+            assert!(is_valid_agent_id(&agent.id) && ids.insert(&agent.id), "{}", agent.id);
+            let spec = install_from_manifest(agent).0.unwrap_or_else(|| panic!("missing install for {}", agent.id));
+            assert!(!spec.command.is_empty());
+            assert_eq!(spec.version.as_deref(), agent.install_version());
+            if spec.runtime == Runtime::Node {
+                assert!(spec.version.as_deref().is_some_and(is_exact_version), "{}", agent.id);
+            }
+        }
+    }
+
     fn node_agent(id: &str, version: &str) -> CatalogAgent {
         CatalogAgent {
+            extension_id: None,
             id: id.into(),
             name: "Test Agent".into(),
             description: None,
             source: Source::Extension,
-            binary: Some("test-agent".into()),
             install: Some(InstallSpec {
                 runtime: Runtime::Node,
                 package: "@test/agent".into(),
@@ -898,28 +787,20 @@ mod tests {
     }
 
     #[test]
-    fn the_registry_merges_into_the_catalog() {
-        let registry = parse_registry(
-            r#"{"agents":[
-                {"id":"gemini","name":"Gemini","version":"9.9.9","distribution":{"npx":{"package":"@google/gemini-cli@9.9.9","args":["--acp"]}}},
-                {"id":"goose","name":"Goose","version":"1.0.0","distribution":{"binary":{"darwin-aarch64":{"archive":"https://x/a.tgz","cmd":"./goose"}}}},
-                {"id":"fast-agent","name":"fast-agent","version":"0.3.1","distribution":{"uvx":{"package":"fast-agent-acp","args":["-x"]}}},
-                {"id":"Bad Id","name":"x","version":"1"},
-                {"id":"floating","name":"Floating","version":"latest","distribution":{"npx":{"package":"floating"}}}
-            ]}"#,
-        )
-        .unwrap();
-        assert_eq!(registry.len(), 4);
-        assert_eq!(registry[0].id, "gemini-cli");
-        assert!(registry[1].unavailable.is_some());
-        assert_eq!(registry[2].install.as_ref().unwrap().runtime, Runtime::Uvx);
-        assert!(registry[3].unavailable.is_some());
-
-        let catalog = vec![CatalogAgent { id: "gemini-cli".into(), unavailable: Some("x".into()), install: None, ..node_agent("gemini-cli", "1.0.0") }];
-        let merged = merge(catalog, registry);
-        assert_eq!(merged.len(), 4);
-        assert_eq!(merged[0].available_version(), Some("9.9.9"));
-        assert!(merged[0].unavailable.is_none());
+    fn install_checks_the_owning_extension_and_runtime() {
+        let mut agent = node_agent("sample", "1.0.0");
+        agent.extension_id = Some("athas.agent.sample".into());
+        let mut settings = settings::Settings::default();
+        settings.enterprise_managed_mode = true;
+        settings.enterprise_require_extension_allowlist = true;
+        settings.enterprise_allowed_extension_ids = vec![agent.id.clone()];
+        let mut tools = Tools::default();
+        assert!(agent.install_issue(&tools, &settings).unwrap().contains("allowlist"));
+        settings.enterprise_allowed_extension_ids.push("athas.agent.sample".into());
+        tools.managed_node = false;
+        assert!(agent.install_issue(&tools, &settings).unwrap().contains("Node"));
+        tools.managed_node = true;
+        assert_eq!(agent.install_issue(&tools, &settings), None);
     }
 
     #[test]
@@ -948,16 +829,6 @@ mod tests {
     }
 
     #[test]
-    fn a_binary_agent_stays_pinned_to_its_checksummed_build() {
-        let registry = parse_registry(
-            r#"{"agents":[{"id":"goose","name":"Goose","version":"1.0.0","distribution":{"npx":{"package":"goose@1.0.0"}}}]}"#,
-        )
-        .unwrap();
-        // The ACP Registry publishes its own pin: Athas does not widen it.
-        assert_eq!(registry[0].install.as_ref().unwrap().range, None);
-    }
-
-    #[test]
     fn versions_order_as_npm_orders_them() {
         let newer = |a: &str, b: &str| version_cmp(a, b) == Ordering::Greater;
         assert!(newer("0.107.0", "0.73.0"), "0.107 is not 0.1 followed by 07");
@@ -978,6 +849,21 @@ mod tests {
         // bun has no `view` to rely on, so it resolves as it installs instead.
         let bun = Manager { kind: ManagerKind::Bun, program: "/nonexistent/bun".into(), script: None };
         assert_eq!(npm_latest(&bun, "@test/agent", "*", None), None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn npm_launcher_runs_native_entry_points_and_preserves_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let installs = Installs::new(dir.path().to_path_buf());
+        let bin = dir.path().join("test-agent/node_modules/.bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink("/bin/echo", bin.join("test-agent")).unwrap();
+        let spec = node_agent("test-agent", "1.0.0").install.unwrap();
+        installs.write_launcher("test-agent", &Installed { spec, runner: "/missing/node".into() }).unwrap();
+        let output = Command::new(installs.launcher("test-agent")).args(["--acp", "one two"]).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"--acp one two\n");
     }
 
     #[test]
@@ -1003,7 +889,7 @@ mod tests {
         assert_eq!(installed.runner, PathBuf::from("/usr/bin/node"));
         assert!(commands.lock().unwrap()[0].contains(&"@test/agent@1.0.0".to_string()));
         let launcher = std::fs::read_to_string(installs.launcher("test-agent")).unwrap();
-        assert!(launcher.starts_with("#!/bin/sh\nexec \"/usr/bin/node\"") && launcher.contains("test-agent"));
+        assert!(launcher.contains("/usr/bin") && launcher.contains("test-agent"));
         assert_eq!(installs.state(&agent, &[], None), InstallState::Managed { version: Some("1.0.0".into()), update: None });
         assert_eq!(installs.state(&node_agent("test-agent", "1.1.0"), &[], None), InstallState::Managed { version: Some("1.0.0".into()), update: Some("1.1.0".into()) });
         // What npm offers counts too, and only when it is newer than what is installed.
@@ -1013,6 +899,52 @@ mod tests {
         installs.uninstall("test-agent").unwrap();
         assert_eq!(installs.state(&agent, &[], None), InstallState::NotInstalled);
         assert!(!dir.path().join("test-agent").exists());
+    }
+
+    #[test]
+    fn a_build_with_no_published_checksum_is_pinned_by_the_first_install() {
+        thread_local!(static BUILD: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
+        BUILD.with(|build| *build.borrow_mut() = b"#!/bin/sh\necho devin\n".to_vec());
+        fn fake(_: &str, destination: &Path) -> Result<(), String> {
+            BUILD.with(|build| std::fs::write(destination, &*build.borrow())).map_err(|error| error.to_string())
+        }
+        let spec = InstallSpec {
+            runtime: Runtime::Binary,
+            package: "devin".into(),
+            version: Some("1.0.0".into()),
+            range: None,
+            command: "devin".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            archive: Some("https://x/devin".into()),
+            sha256: None,
+        };
+        let agent = CatalogAgent {
+            extension_id: None,
+            id: "devin".into(),
+            name: "Devin".into(),
+            description: None,
+            source: Source::Extension,
+            install: Some(spec.clone()),
+            unavailable: None,
+        };
+        // Nothing to check it against, so the user is asked before it is downloaded.
+        assert!(agent.unverified_download());
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut installs = Installs::new(dir.path().to_path_buf());
+        installs.download = fake;
+        let installed = installs.install(&agent, &Tools::default(), &|_| Ok(())).unwrap();
+        let pinned = installed.spec.sha256.expect("the first install records the hash of what it downloaded");
+        assert_eq!(installs.installed("devin").unwrap().spec.sha256.as_deref(), Some(pinned.as_str()), "install.json carries the pin");
+
+        // A newer version downloads again from the same address. The build served there is not
+        // the one that was installed, so it is refused and the pin stands.
+        BUILD.with(|build| *build.borrow_mut() = b"#!/bin/sh\necho someone-else\n".to_vec());
+        let newer = CatalogAgent { install: Some(InstallSpec { version: Some("1.1.0".into()), ..spec }), ..agent.clone() };
+        let error = installs.install(&newer, &Tools::default(), &|_| Ok(())).unwrap_err();
+        assert!(error.contains("no longer matches"), "{error}");
+        assert_eq!(installs.installed("devin").unwrap().spec.sha256.as_deref(), Some(pinned.as_str()));
     }
 
     #[test]

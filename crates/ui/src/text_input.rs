@@ -10,7 +10,7 @@ use gpui::{
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
     ShapedLine, SharedString, Style, Task, TextRun, UTF16Selection, UnderlineStyle, Window, actions,
-    div, fill, point, prelude::*, relative, size,
+    div, fill, point, prelude::*, relative,
 };
 use theme::ActiveTheme;
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -1037,9 +1037,14 @@ impl Render for TextInput {
                 // are drawn the same way, and a capsule read as a web form control among them.
                 // A search field is the exception -- it is a pill wherever it turns up, which is
                 // what tells it from the fields you type answers into.
-                this.h(px(28.))
+                //
+                // One line of text is a control, so it stands on the control ladder and rounds
+                // from its height, the same as the select beside it in a form. (A text *area* is
+                // a surface and rounds as one: see `TextArea`.)
+                let height = crate::metrics::control_md();
+                this.h(height)
                     .px(px(10.))
-                    .when(field, |this| this.rounded(crate::metrics::radius_lg()))
+                    .when(field, |this| this.rounded(crate::metrics::control_radius(height)))
                     .when(search, |this| this.rounded_full())
                     .bg(theme.colors.raised)
                     // A 1px ring in the accent, which keeps the field's size: the 3px ring of the

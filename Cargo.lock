@@ -201,9 +201,11 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "block2 0.6.2",
+ "browser_view",
  "bzip2",
  "chrono",
  "dirs 6.0.0",
+ "dunce",
  "editor",
  "extension_host",
  "extensions",
@@ -211,9 +213,11 @@ dependencies = [
  "flate2",
  "futures",
  "git_diff",
+ "git_panel",
  "github_panel",
  "gpui-pre",
  "ignore",
+ "image",
  "keymap",
  "libc",
  "log",
@@ -233,11 +237,13 @@ dependencies = [
  "sha2 0.10.9",
  "tar",
  "tempfile",
+ "terminal_view",
  "theme",
  "tooling",
  "ui",
  "unicode-segmentation",
  "ureq",
+ "util",
  "web-time",
  "workbench_api",
  "workspace",
@@ -1147,6 +1153,7 @@ dependencies = [
  "theme",
  "ui",
  "url",
+ "util",
  "viewer",
  "wasm-bindgen",
  "web-sys",
@@ -1501,6 +1508,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "url",
  "windows-sys 0.61.2",
 ]
 
@@ -1684,9 +1692,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.2"
+version = "0.18.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a373e3602691c3cdea496d2f0ee5935151e6168fe87739483c463db1b2f2f87"
+checksum = "6d1051564d50bd034562c2205b1757823903e6bdf5f9cc4b0bb1d3d757889010"
 dependencies = [
  "time",
  "version_check",
@@ -1999,7 +2007,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2205,6 +2213,7 @@ dependencies = [
  "serde_json",
  "theme",
  "ui",
+ "util",
  "workbench_api",
 ]
 
@@ -2726,6 +2735,7 @@ dependencies = [
  "gpui-pre",
  "hex",
  "paths",
+ "sandbox",
  "serde",
  "serde_json",
  "settings",
@@ -2736,6 +2746,9 @@ dependencies = [
  "theme",
  "tooling",
  "ureq",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "web-time",
 ]
 
@@ -2764,6 +2777,8 @@ dependencies = [
  "tempfile",
  "theme",
  "ui",
+ "util",
+ "workbench_api",
 ]
 
 [[package]]
@@ -3430,6 +3445,7 @@ dependencies = [
  "tempfile",
  "theme",
  "ui",
+ "util",
  "version_control",
  "web-time",
  "workbench_api",
@@ -3505,6 +3521,7 @@ dependencies = [
  "settings",
  "theme",
  "ui",
+ "util",
  "web-time",
  "web_protocol",
  "workbench_api",
@@ -5549,8 +5566,12 @@ dependencies = [
 name = "multibuffer"
 version = "0.1.0"
 dependencies = [
+ "dirs 6.0.0",
  "extensions",
  "gpui-pre",
+ "paths",
+ "serde",
+ "serde_json",
  "theme",
  "ui",
 ]
@@ -6630,7 +6651,6 @@ name = "paths"
 version = "0.1.0"
 dependencies = [
  "dirs 6.0.0",
- "tempfile",
 ]
 
 [[package]]
@@ -6900,9 +6920,11 @@ dependencies = [
  "base64 0.22.1",
  "cli",
  "dirs 6.0.0",
+ "extensions",
  "flate2",
  "futures",
  "gif",
+ "git_diff",
  "gpui-pre",
  "image",
  "keymap",
@@ -9236,6 +9258,7 @@ dependencies = [
  "tempfile",
  "theme",
  "ui",
+ "util",
  "web-time",
  "workbench_api",
  "wsl_core",
@@ -10275,6 +10298,7 @@ dependencies = [
  "theme",
  "ui",
  "usvg",
+ "util",
  "workbench_api",
 ]
 
@@ -11624,6 +11648,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "url",
+ "util",
  "web-time",
 ]
 

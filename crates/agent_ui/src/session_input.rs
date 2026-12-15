@@ -14,7 +14,6 @@ use std::{
     time::Duration,
 };
 
-use base64::Engine as _;
 use gpui::{App, AppContext as _, Context, Entity, Subscription, Window};
 
 use crate::{
@@ -31,8 +30,6 @@ const MAX_PROJECT_FILES: usize = 20_000;
 const MENU_FILES: usize = 8;
 const MENU_SESSIONS: usize = 3;
 const MENU_COMMANDS: usize = 8;
-/// The largest image attached, as Athas allows.
-const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 /// How much of an earlier session goes along with a mention of it.
 const SESSION_SUMMARY_CHARS: usize = 16_000;
 /// How long edits to an attached open file pause before it is re-read (`ATTACHED_TEXT_SETTLE_MS`).
@@ -150,7 +147,12 @@ impl SessionView {
             let composer = self.composer.read(cx);
             (composer.text().to_string(), composer.cursor())
         };
-        let completion = match mentions::trigger(&text, cursor) {
+        let trigger = mentions::trigger(&text, cursor);
+        if !matches!(trigger, Some(Trigger::Slash { .. })) && self.completion.as_ref().is_some_and(|menu| matches!(menu.trigger, Trigger::Slash { .. })) {
+            self.skills = None;
+            self.loading_skills = None;
+        }
+        let completion = match trigger {
             Some(trigger @ Trigger::Mention { .. }) => {
                 self.load_project_files(cx);
                 self.load_saved_sessions(cx);
@@ -397,7 +399,9 @@ impl SessionView {
 
     pub(crate) fn remove_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.attachments.len() {
-            self.attachments.remove(index);
+            if let Attachment::File(path) = self.attachments.remove(index) {
+                self.tools.pinned.remove(&path);
+            }
             cx.notify();
         }
     }
@@ -409,7 +413,9 @@ impl SessionView {
         indices.dedup();
         for index in indices.into_iter().rev() {
             if index < self.attachments.len() {
-                self.attachments.remove(index);
+                if let Attachment::File(path) = self.attachments.remove(index) {
+                    self.tools.pinned.remove(&path);
+                }
             }
         }
         if attachment_groups_closed(&self.attachments, self.open_attachment_group) {
@@ -504,40 +510,6 @@ impl SessionView {
         held
     }
 
-    pub(crate) fn attach_image(&mut self, image: gpui::Image, cx: &mut Context<Self>) {
-        if image.bytes.len() > MAX_IMAGE_BYTES {
-            self.input_notice = Some("Images up to 5 MB can be attached".into());
-            cx.notify();
-            return;
-        }
-        let count = self.attachments.iter().filter(|attachment| matches!(attachment, Attachment::Image { .. })).count() + 1;
-        let name = format!("Pasted image {count}.{}", image.format.extension());
-        let data = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
-        self.add_attachment(Attachment::Image { name, media_type: image.format.mime_type().to_string(), data });
-        self.input_notice = None;
-        cx.notify();
-    }
-
-    /// Dropped or pasted files: images go along as images, other files as mentions.
-    pub(crate) fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        for path in paths {
-            match mentions::image_media_type(&path) {
-                Some(media_type) => match std::fs::read(&path) {
-                    Ok(bytes) if bytes.len() <= MAX_IMAGE_BYTES => {
-                        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
-                        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                        self.add_attachment(Attachment::Image { name, media_type: media_type.to_string(), data });
-                    }
-                    Ok(_) => self.input_notice = Some("Images up to 5 MB can be attached".into()),
-                    Err(error) => self.input_notice = Some(format!("Could not read {}: {error}", path.display())),
-                },
-                None if path.is_file() => self.add_attachment(Attachment::File(path)),
-                None => {}
-            }
-        }
-        cx.notify();
-    }
-
     pub(crate) fn load_project_files(&mut self, cx: &mut Context<Self>) {
         if self.project_files.is_some() || self.loading_files.is_some() {
             return;
@@ -550,7 +522,6 @@ impl SessionView {
             let files = cx.background_spawn(async move { project_files(&root) }).await;
             this.update(cx, |this, cx| {
                 this.project_files = Some(Arc::new(files));
-                this.project_files_listed(cx);
                 this.loading_files = None;
                 if this.completion.is_some() || this.composer.read(cx).text().contains('@') {
                     this.update_completion(cx);
@@ -599,6 +570,16 @@ impl SessionView {
         None
     }
 
+    pub fn attach_memory(&mut self, memory: &crate::memory::MemoryEvent, cx: &mut Context<Self>) {
+        let label = format!("Memory · {}", memory.title);
+        self.add_attachment(Attachment::Context {
+            reference: crate::context_refs::ContextRef::Tab { title: label.clone(), path: None, kind: Some("memory".into()), id: None },
+            label,
+            content: memory.body.clone(),
+        });
+        cx.notify();
+    }
+
     /// Attaches a skill to the next prompt, as picking it with `/` does.
     pub fn attach_skill(&mut self, skill: &crate::skills::Skill, cx: &mut Context<Self>) {
         self.add_attachment(Attachment::Skill { title: skill.title.clone(), content: skill.content.clone() });
@@ -617,6 +598,7 @@ impl SessionView {
             this.update(cx, |this, cx| {
                 this.skills = Some(Arc::new(skills));
                 this.loading_skills = None;
+                this.refresh_open_context_menu(cx);
                 if this.completion.is_some() || this.composer.read(cx).text().contains('/') {
                     this.update_completion(cx);
                 }
@@ -638,7 +620,6 @@ impl SessionView {
             this.update(cx, |this, cx| {
                 this.saved_sessions = Some(Arc::new(sessions));
                 this.loading_sessions = None;
-                this.project_files_listed(cx);
                 if this.completion.is_some() {
                     this.update_completion(cx);
                 }

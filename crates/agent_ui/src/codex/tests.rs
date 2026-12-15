@@ -1,6 +1,3 @@
-//! Codex end to end: the real ACP client on one side, the bridge in the middle, and a scripted
-//! app-server in-process on the other. No `codex` program runs.
-
 use std::{cell::RefCell, rc::Rc, sync::{Arc, Mutex}};
 
 use futures::{StreamExt as _, channel::mpsc, executor::LocalPool, task::LocalSpawnExt as _};
@@ -9,8 +6,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{
     acp::{
-        client::{AgentConnection, ClientEvent},
-        open_session,
+        client::ClientEvent,
         rpc::Transport,
         schema as acp,
     },
@@ -53,7 +49,9 @@ async fn fake_app_server(transport: Transport, received: Received, signed_in: bo
                 { "model": "hidden", "hidden": true }
             ] }),
             "thread/start" => json!({ "thread": { "id": "th-1" } }),
-            "thread/resume" => json!({ "thread": { "id": message["params"]["threadId"] } }),
+            "thread/resume" => json!({ "model": "gpt-b", "thread": { "id": message["params"]["threadId"], "turns": [
+                {"items": [{"type":"userMessage","content":[{"type":"text","text":"Previous question"}]}]}
+            ] } }),
             "turn/start" => {
                 send(json!({ "id": id, "result": { "turn": { "id": "tu-1" } } }));
                 play_turn(&send, &notify, &mut incoming, &received).await;
@@ -74,6 +72,10 @@ async fn play_turn(send: &impl Fn(Value), notify: &impl Fn(&str, Value), incomin
     notify("item/agentMessage/delta", json!({ "threadId": thread, "turnId": "tu-1", "itemId": "m1", "delta": "Looking" }));
     notify("item/agentMessage/delta", json!({ "threadId": thread, "turnId": "tu-1", "itemId": "m1", "delta": " now." }));
     notify("item/agentMessage/delta", json!({ "threadId": "other", "turnId": "tu-9", "itemId": "x", "delta": "not ours" }));
+    notify("turn/plan/updated", json!({"threadId":thread,"turnId":"tu-1","plan":[{"step":"Inspect changes","status":"inProgress"}]}));
+    send(json!({"id":99,"method":"item/tool/requestUserInput","params":{"threadId":thread,"turnId":"tu-1","questions":[{"id":"color","question":"Color?","options":[{"label":"Blue"}]}]}}));
+    let response = next_message(incoming,received).await.unwrap();
+    assert_eq!(response["result"]["answers"]["color"]["answers"],json!(["Blue"]));
     let command = json!({ "type": "commandExecution", "id": "c1", "command": "cargo test" });
     notify("item/started", json!({ "threadId": thread, "turnId": "tu-1", "item": command }));
     send(json!({ "id": 100, "method": "item/commandExecution/requestApproval", "params": { "threadId": thread, "turnId": "tu-1", "itemId": "c1", "command": "cargo test" } }));
@@ -97,7 +99,11 @@ async fn play_turn(send: &impl Fn(Value), notify: &impl Fn(&str, Value), incomin
     send(json!({ "id": 102, "method": "item/tool/call", "params": { "threadId": thread, "turnId": "tu-1", "tool": "athas_open_pull_request", "arguments": { "number": 42, "title": "Fix" } } }));
     let opened = next_message(incoming, received).await.unwrap();
     assert_eq!(opened["result"]["contentItems"][0]["text"], "Pull request #42 opened in Athas.");
-    notify("thread/tokenUsage/updated", json!({ "threadId": thread, "turnId": "tu-1", "tokenUsage": { "total": { "totalTokens": 1200 }, "modelContextWindow": 200000 } }));
+    // What Codex sends: everything the thread has spent, and what the last request sent.
+    notify(
+        "thread/tokenUsage/updated",
+        json!({ "threadId": thread, "turnId": "tu-1", "tokenUsage": { "total": { "totalTokens": 9900 }, "last": { "totalTokens": 1200 }, "modelContextWindow": 200000 } }),
+    );
     notify("turn/completed", json!({ "threadId": thread, "turn": { "id": "tu-1", "status": "completed" } }));
 }
 
@@ -111,9 +117,12 @@ struct Run {
 }
 
 fn run(answer: Option<&str>, signed_in: bool, change_model: Option<&str>) -> Run {
+    run_session(answer, signed_in, change_model, None)
+}
+
+fn run_session(answer: Option<&str>, signed_in: bool, change_model: Option<&str>, resume: Option<&str>) -> Run {
     let mut pool = LocalPool::new();
     let spawner = pool.spawner();
-    let (client_end, agent_end) = Transport::pair();
     let (bridge_codex, server_codex) = Transport::pair();
     let received = Received::default();
     spawner.spawn_local(fake_app_server(server_codex, received.clone(), signed_in)).unwrap();
@@ -135,13 +144,13 @@ fn run(answer: Option<&str>, signed_in: bool, change_model: Option<&str>) -> Run
     let saved_sink = saved.clone();
     let config = CodexConfig {
         cwd: "/work".into(),
+        folders: vec!["/lib".into()],
         settings: CodexSettings::default(),
         browser_tool: None,
         host: Some(host_tx),
         save_settings: Some(Arc::new(move |settings: &CodexSettings| saved_sink.lock().unwrap().push(settings.clone()))),
     };
-    spawner.spawn_local(serve(agent_end, bridge_codex, config)).unwrap();
-    let (connection, mut events, io) = AgentConnection::new(client_end, None);
+    let (connection, mut events, io) = connect(bridge_codex, config);
     spawner.spawn_local(io).unwrap();
     let transcript = Rc::new(RefCell::new(Transcript::default()));
     let asked = Rc::new(RefCell::new(Vec::new()));
@@ -155,6 +164,9 @@ fn run(answer: Option<&str>, signed_in: bool, change_model: Option<&str>) -> Run
                         ClientEvent::Update(update) => {
                             transcript.borrow_mut().apply(update);
                         }
+                        ClientEvent::Elicitation(request) => {
+                            request.respond.send(json!({"action":"accept","content":{"q0000":"Blue"}})).unwrap();
+                        }
                         ClientEvent::Permission(request) => {
                             asked.borrow_mut().push(request.tool_call.fields.title.clone().unwrap_or_default());
                             let _ = request.respond.send(answer.clone().map(acp::PermissionOptionId::new));
@@ -167,18 +179,21 @@ fn run(answer: Option<&str>, signed_in: bool, change_model: Option<&str>) -> Run
     }
     let change_model = change_model.map(str::to_string);
     let stop = pool.run_until(async move {
-        let opened = open_session(&connection, std::path::Path::new("/work"), None, false, &[]).await.map_err(|error| error.to_string())?;
+        let opened = connection.open(resume.map(str::to_owned),false).await.map_err(|error| error.to_string())?;
         assert_eq!(opened.session_id, "th-1");
         let options = opened.config_options.unwrap();
         assert_eq!(options.iter().map(|option| option.id.0.to_string()).collect::<Vec<_>>(), ["model", "effort"]);
+        let model = crate::thread::ConfigOption::from_acp(options[0].clone()).unwrap();
+        assert_eq!(model.current, "default");
+        assert_eq!(model.current_name(), if resume.is_some() { "GPT B" } else { "GPT A" });
         if let Some(model) = change_model {
-            connection.set_config_option(&opened.session_id, "model", &model).await.map_err(|error| error.to_string())?;
+            connection.set_config("model", &model).map_err(|error| error.to_string())?;
         }
         let prompt = vec![
             acp::ContentBlock::Text(acp::TextContent::new("Fix the tests")),
             acp::ContentBlock::Image(acp::ImageContent::new("aGk=", "image/png")),
         ];
-        connection.prompt(&opened.session_id, prompt).await.map(|response| response.stop_reason).map_err(|error| error.to_string())
+        connection.prompt(prompt).await.map(|response| response.stop_reason).map_err(|error| error.to_string())
     });
     pool.run_until_stalled();
     let transcript = transcript.borrow().clone();
@@ -194,14 +209,24 @@ fn params<'a>(run: &'a Run, method: &str) -> &'a Value {
 }
 
 #[test]
+fn resume_uses_the_original_thread_and_its_history() {
+    let run = run_session(Some("accept"), true, None, Some("th-1"));
+    assert_eq!(params(&run, "thread/resume")["threadId"], "th-1");
+    assert!(!run.received.iter().any(|(method, _)| method == "thread/start" || method == "thread/read"));
+    assert!(matches!(run.transcript.entries.first(), Some(crate::thread::Entry::User(message)) if message.text == "Previous question"));
+}
+
+#[test]
 fn a_turn_streams_into_the_transcript() {
     let run = run(Some("accept"), true, None);
     assert_eq!(run.stop, Ok(acp::StopReason::EndTurn));
+    assert_eq!(run.transcript.plan[0].content, "Inspect changes");
     let methods: Vec<&str> = run.received.iter().map(|(method, _)| method.as_str()).collect();
     assert_eq!(&methods[..6], ["initialize", "initialized", "account/read", "model/list", "thread/start", "turn/start"]);
 
     let start = params(&run, "thread/start");
     assert_eq!(start["cwd"], "/work");
+    assert_eq!(start["config"]["sandbox_workspace_write.writable_roots"], json!(["/lib"]));
     assert_eq!(start["sandbox"], "workspace-write");
     assert_eq!(start["approvalPolicy"], "on-request");
     let tools: Vec<&str> = start["dynamicTools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
@@ -227,6 +252,7 @@ fn a_turn_streams_into_the_transcript() {
     assert_eq!(diffs[1], ("/abs/new.txt".into(), None, "hello".into()));
     assert_eq!(run.transcript.agent_title.as_deref(), Some("Fix tests"));
     assert_eq!(run.host_calls, [(OPEN_PULL_REQUEST_TOOL.to_string(), json!({ "number": 42, "title": "Fix" }))]);
+    // The meter shows what is in the context (`last`), not what the thread has spent (`total`).
     assert_eq!(run.transcript.usage.as_ref().map(|usage| (usage.used, usage.size)), Some((1200, 200000)));
 }
 
@@ -255,6 +281,20 @@ fn signed_out_codex_asks_for_a_sign_in() {
 }
 
 #[test]
+fn an_update_is_named_after_the_install_it_would_replace() {
+    assert_eq!(version_number("codex-cli 0.163.0"), Some("0.163.0".to_string()));
+    assert_eq!(version_number("0.177.1"), Some("0.177.1".to_string()));
+    assert_eq!(version_number("codex-cli"), None);
+    // The command is the one that installed this copy, so the update lands where the old one is.
+    assert_eq!(update_command_for(Some(std::path::Path::new("/Users/x/.bun/bin/codex"))), "bun add -g @openai/codex");
+    assert_eq!(update_command_for(Some(std::path::Path::new("/Users/x/Library/pnpm/codex"))), "pnpm add -g @openai/codex");
+    assert_eq!(update_command_for(Some(std::path::Path::new("/usr/local/bin/codex"))), INSTALL_HINT);
+    assert_eq!(update_command_for(None), INSTALL_HINT);
+    // Nothing has been read yet, and nothing is read here.
+    assert_eq!(update_available(), None);
+}
+
+#[test]
 fn file_changes_become_old_and_new_text() {
     let item = json!({ "type": "fileChange", "changes": [
         { "path": "a.rs", "kind": "delete", "diff": "gone" },
@@ -271,8 +311,17 @@ fn thread_and_turn_settings_carry_only_what_is_set() {
     assert_eq!(thread.get("model"), Some(&json!("gpt-test")));
     assert!(!thread.contains_key("personality"));
     let mut turn = serde_json::Map::new();
-    apply_turn_settings(&mut turn, &settings);
+    apply_turn_settings(&mut turn, &settings, Some("gpt-default"));
     assert_eq!(turn["collaborationMode"]["settings"]["reasoning_effort"], json!("high"));
+    assert_eq!(turn["collaborationMode"]["settings"]["model"], json!("gpt-test"));
+    // Nothing picked: the collaboration mode carries the default this build reported, and
+    // carries no model at all when there is none to carry.
+    let mut chosen = serde_json::Map::new();
+    apply_turn_settings(&mut chosen, &CodexSettings { collaboration_mode: Some("plan".into()), ..CodexSettings::default() }, Some("gpt-default"));
+    assert_eq!(chosen["collaborationMode"]["settings"]["model"], json!("gpt-default"));
+    let mut unknown = serde_json::Map::new();
+    apply_turn_settings(&mut unknown, &CodexSettings { collaboration_mode: Some("plan".into()), ..CodexSettings::default() }, None);
+    assert!(unknown["collaborationMode"]["settings"].get("model").is_none());
     assert_eq!(chat_title(&json!({ "title": "   " })), Err("A chat title is required."));
     assert!(resource_number(&json!({ "number": 0 }), "issue").is_err());
     let models = normalize_models(&json!({ "models": [{ "id": "m", "supportedReasoningEfforts": [{ "reasoningEffort": "low" }], "defaultReasoningEffort": "low" }] }));

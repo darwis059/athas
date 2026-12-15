@@ -348,7 +348,8 @@ impl Workbench {
         let tab_details = tab_details(&file_paths);
         // The welcome opens as a tab of its own in the top-left group (`openOnboardingBuffer`).
         let welcome = self.onboarding.as_ref().filter(|_| group_id == layout.leading).map(|(view, _)| view.clone());
-        let welcome_active = welcome.is_some() && (self.onboarding_reopened || tabs.tabs.is_empty());
+        let draft = self.state.session_draft().filter(|_| group_id == layout.panes.active && layout.leading != u64::MAX);
+        let welcome_active = welcome.is_some() && (self.onboarding_reopened || (draft.is_none() && tabs.tabs.is_empty()));
         let close_shortcut = cx
             .try_global::<keymap::ActiveKeymap>()
             .and_then(|active| keymap::shortcuts_by_command(&active.bindings).get("file.close").map(|key| SharedString::from(keymap::display_key(key))));
@@ -507,6 +508,11 @@ impl Workbench {
         // slight move between down and up does not swallow the click (New, More).
         // Fullscreen lives in the More actions menu rather than the strip.
         let more_session = front_session.clone();
+        let front_session = front_session.filter(|id| {
+            self.centre_views.get(&crate::centre_views::tab_key(&TabItem::Session { id: id.clone() }))
+                .and_then(|view| view.session.as_ref())
+                .is_some_and(|session| !session.read(cx).is_new_session())
+        });
         let actions = crate::over_drag_region(pane_actions().id(gpui::ElementId::Name(format!("centre-actions-{group_id}").into())))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when_some(vim_editor, |this, editor| this.child(editor::VimModeIndicator::new(editor)))
@@ -525,14 +531,6 @@ impl Workbench {
                         .active(side_shown)
                         .on_click(|_, _, cx| agent_ui::toggle_session_side_panel(cx)),
                 )
-                .child({
-                    let has_server = self.session_panes.get(&id.0).is_some_and(|panes| panes.server.is_some());
-                    let session = id.0.clone();
-                    Button::icon(gpui::ElementId::Name(format!("session-browser-{}", id.0).into()), IconName::Globe)
-                        .size(ButtonSize::Small)
-                        .tooltip(if has_server { "Open dev server" } else { "Open browser" })
-                        .on_click(cx.listener(move |this, _, window, cx| this.open_session_browser_for(&session, None, true, window, cx)))
-                })
             })
             .when(split, |this| {
                 this.child(
@@ -621,10 +619,12 @@ impl Workbench {
 
         let body = match tabs.active_item().cloned() {
             _ if welcome_active => div().flex().flex_1().min_h_0().children(welcome).into_any_element(),
-            Some(TabItem::ProjectDashboard { id }) => self.render_project_dashboard(&id, window, cx),
-            Some(item) => self.render_tab_content(group_id, &item, cx),
-            None if split => div().flex_1().into_any_element(),
-            None => self.render_no_tabs(window, cx),
+            Some(item) => self.render_tab_content(group_id, &item),
+            None => match draft {
+                Some(id) => self.render_tab_content(group_id, &TabItem::Session { id: id.clone() }),
+                None if split => div().flex_1().into_any_element(),
+                None => self.render_no_tabs(cx),
+            },
         };
         let body = match self.docked_outline(group_id, layout, cx) {
             Some(outline) => div()
@@ -748,8 +748,6 @@ impl Workbench {
                     state.open_file(&path);
                 });
             }))
-            .capture_any_mouse_down(cx.listener(move |this, _, _, cx| this.interrupt_follow(group_id, cx)))
-            .capture_key_down(cx.listener(move |this, _: &gpui::KeyDownEvent, _, cx| this.interrupt_follow(group_id, cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -1009,11 +1007,8 @@ impl Workbench {
                 IconName::Sparkle,
             ),
             TabItem::File { path } => (project_name(path), IconName::File),
-            TabItem::ProjectDashboard { id } => (
-                self.state.project(id).map_or("Project".to_string(), |project| project.name.clone()),
-                IconName::Folder,
-            ),
-            TabItem::Welcome => ("Welcome".to_string(), IconName::File),
+            // A tab kind this build dropped is gone before the layout is drawn.
+            TabItem::Gone => ("Closed".to_string(), IconName::File),
             TabItem::Resource { kind, title, .. } => (
                 // The catalog's buffer is "Integrations" (`SINGLETON_TOOL_BUFFER_METADATA`), whatever
                 // older callers titled it.
@@ -1030,12 +1025,12 @@ impl Workbench {
                     "git-blame" => IconName::History,
                     "references" => IconName::Link,
                     "outline" => IconName::ListChecks,
-                    "history" => IconName::History,
                     "team" | "team-session" => IconName::Users,
                     "github-issue" => IconName::CircleDot,
                     "github-run" => IconName::PlayCircle,
                     "agent-review" => IconName::GitDiff,
                     "skills" => IconName::BookOpen,
+                    "memory" => IconName::Brain,
                     "acp-inspector" => IconName::ArrowsLeftRight,
                     "browser" => IconName::Globe,
                     "preview" => IconName::Eye,
@@ -1065,7 +1060,7 @@ impl Workbench {
         (!tab_open).then(|| outline.clone().into_any_element())
     }
 
-    fn render_tab_content(&self, group: u64, item: &TabItem, cx: &App) -> AnyElement {
+    fn render_tab_content(&self, group: u64, item: &TabItem) -> AnyElement {
         if let Some(view) = self.centre_views.get(&crate::centre_views::view_key(group, item)) {
             return div().flex().flex_col().flex_1().min_h_0().min_w_0().overflow_hidden().child(view.view.clone()).into_any_element();
         }
@@ -1085,13 +1080,33 @@ impl Workbench {
             TabItem::File { path } => EmptyState::new(project_name(path))
                 .icon(IconName::File)
                 .message("The editor arrives with the editor port."),
-            TabItem::ProjectDashboard { .. } | TabItem::Welcome => self.no_tabs_state(cx),
             TabItem::Resource { title, .. } => EmptyState::new(title.clone()).icon(IconName::Square),
+            TabItem::Gone => EmptyState::new("Closed").icon(IconName::Square),
         };
         div().flex().flex_1().items_center().justify_center().child(content).into_any_element()
     }
 
     fn no_tabs_state(&self, cx: &App) -> EmptyState {
+        if let Some(chrome) = crate::web_chrome::web_chrome(cx) {
+            if let Some(workspace) = (chrome.open_workspace)(cx) {
+                return EmptyState::new(workspace)
+                    .message("Choose a file from the sidebar or search the repository.")
+                    .action(
+                        Button::new("empty-quick-open", "Quick Open")
+                            .variant(ButtonVariant::Accent)
+                            .leading_icon(IconName::Search)
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(QuickOpen), cx)),
+                    );
+            }
+            return EmptyState::new("Open a cloud workspace")
+                .message("Choose a GitHub repository and branch to get started.")
+                .action(
+                    Button::new("empty-open-repository", "Open GitHub Repository")
+                        .variant(ButtonVariant::Accent)
+                        .leading_icon(IconName::Github)
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::OpenGithubRepository), cx)),
+                );
+        }
         let platform = self.platform;
         let ai = ai_enabled(cx);
         let quick_open = Button::new("empty-quick-open", "Quick Open")
@@ -1120,16 +1135,12 @@ impl Workbench {
             .action(open_folder)
     }
 
-    /// With every tab closed, the open project's home (its dashboard) while agents are on, else
-    /// a plain starting point.
-    fn render_no_tabs(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// With every tab closed. A new session takes the place of the last tab to close while
+    /// agents are on (`Workbench::update_state`), so what is left here is onboarding, or a
+    /// starting point for a window with no agents.
+    fn render_no_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         if let Some((view, _)) = &self.onboarding {
             return div().flex().flex_1().min_h_0().child(view.clone()).into_any_element();
-        }
-        if ai_enabled(cx)
-            && let Some(project) = self.state.active_project().map(|project| project.id.clone())
-        {
-            return self.render_project_dashboard(&project, window, cx);
         }
         div()
             .flex()
@@ -1335,9 +1346,19 @@ impl Workbench {
                     window.dispatch_action(action.boxed_clone(), cx);
                 }
             };
-            entries.push(ui::MenuItem::new("Open as Markdown").icon(IconName::File).on_select(run(Box::new(agent_ui::session_commands::OpenChatTranscript))).into());
-            entries.push(ui::MenuItem::new("Share").icon(IconName::Upload).disabled(!has_messages).on_select(run(Box::new(collaboration::ShareSession))).into());
-            entries.push(ui::MenuItem::new("Open in New Window").icon(IconName::WindowExpand).on_select(run(Box::new(crate::agent_commands::OpenAgentInNewWindow))).into());
+            // Opening the conversation as a tab is this menu's own: it is about the thing in
+            // front, not about the session as a row.
+            entries.push(
+                ui::MenuItem::new("Open as Markdown")
+                    .icon(IconName::File)
+                    .disabled(!has_messages)
+                    .on_select(run(Box::new(agent_ui::session_commands::OpenChatTranscript)))
+                    .into(),
+            );
+            // The rest is what the session's row in the sidebar offers, built once so the two
+            // menus cannot drift: Fork, Rename, Copy as Markdown, Export, Share, Move to Project,
+            // Archive, Delete.
+            entries.extend(self.session_menu_entries(id, false, cx));
             entries.push(ui::MenuEntry::Separator);
         }
         let full_screen = self.fullscreen_group.is_some();

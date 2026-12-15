@@ -25,8 +25,9 @@ pub struct AgentRegistry {
     operations: HashMap<String, Operation>,
     errors: HashMap<String, String>,
     installs: Option<Arc<Installs>>,
-    fetch_registry: bool,
+    check_versions: bool,
     loading: Option<Task<()>>,
+    version_check: Option<Task<()>>,
 }
 
 struct GlobalRegistry(Entity<AgentRegistry>);
@@ -37,6 +38,9 @@ impl Global for GlobalRegistry {}
 /// then each installed agent, as (id, name, description).
 pub fn new_chat_agents(cx: &mut App) -> Vec<(String, String, String)> {
     let mut agents = vec![(crate::builtin::AGENT_ID.to_string(), crate::builtin::NAME.to_string(), "Runs on your models, with Athas tools".to_string())];
+    if crate::codex::is_installed() {
+        agents.push((crate::codex::AGENT_ID.into(), crate::codex::NAME.into(), "Uses your local Codex app-server".into()));
+    }
     let registry = AgentRegistry::global(cx);
     let registry = registry.read(cx);
     for agent in registry.agents() {
@@ -64,16 +68,30 @@ impl AgentRegistry {
     /// only place that state is kept.
     fn host_extensions(registry: &Entity<Self>, cx: &mut App) {
         let (status, install, uninstall) = (registry.downgrade(), registry.downgrade(), registry.downgrade());
+        let refresh = registry.downgrade();
         extensions::set_agent_host(
             extensions::AgentHost {
+                refresh: std::rc::Rc::new(move |cx| {
+                    refresh.update(cx, |registry, cx| registry.refresh(cx)).ok();
+                }),
                 status: std::rc::Rc::new(move |id, cx| {
                     let Some(registry) = status.upgrade() else { return extensions::AgentInstall::default() };
                     let registry = registry.read(cx);
                     let state = registry.state(id);
+                    let unavailable = match registry.agent(id) {
+                        _ if extensions::catalog::NATIVE_AGENTS.iter().any(|native| native.id == id) => None,
+                        Some(agent) => agent.install_issue(registry.tools(), settings::get(cx)),
+                        None => Some("Agent catalog unavailable".into()),
+                    };
                     extensions::AgentInstall {
+                        unavailable: unavailable.map(Into::into),
                         installed: state.is_installed(),
                         external: matches!(state, InstallState::External(_)),
-                        update_available: matches!(state, InstallState::Managed { update: Some(_), .. }),
+                        unverified: registry.agent(id).is_some_and(CatalogAgent::unverified_download),
+                        update_version: match &state {
+                            InstallState::Managed { update, .. } => update.clone(),
+                            _ => None,
+                        },
                         version: match state {
                             InstallState::Managed { version, .. } => version,
                             _ => None,
@@ -102,8 +120,8 @@ impl AgentRegistry {
         cx.set_global(GlobalRegistry(registry));
     }
 
-    /// A registry installing under `dir`; `fetch_registry` also downloads the ACP Registry.
-    pub fn new(dir: Option<PathBuf>, fetch_registry: bool, cx: &mut Context<Self>) -> Self {
+    /// Check installed packages for version updates when online.
+    pub fn new(dir: Option<PathBuf>, check_versions: bool, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             agents: Vec::new(),
             states: HashMap::new(),
@@ -111,9 +129,20 @@ impl AgentRegistry {
             operations: HashMap::new(),
             errors: HashMap::new(),
             installs: dir.map(|dir| Arc::new(Installs::new(dir))),
-            fetch_registry,
+            check_versions,
             loading: None,
+            version_check: None,
         };
+        if let Some(extensions) = cx.try_global::<extensions::Extensions>() {
+            let mut revision = extensions.catalog_revision();
+            cx.observe_global::<extensions::Extensions>(move |this: &mut Self, cx| {
+                let next = extensions::get(cx).catalog_revision();
+                if next != revision {
+                    revision = next;
+                    this.refresh(cx);
+                }
+            }).detach();
+        }
         this.refresh(cx);
         this
     }
@@ -147,49 +176,87 @@ impl AgentRegistry {
     }
 
     fn extension_agents(cx: &App) -> Vec<CatalogAgent> {
-        let contributions = match cx.try_global::<extensions::Extensions>() {
-            Some(extensions) => extensions.catalog_agents(),
-            None => extensions::Catalog::bundled()
-                .entries()
-                .iter()
-                .flat_map(|entry| entry.manifest.agents().map(|agent| (entry.manifest.id.clone(), agent.clone())).collect::<Vec<_>>())
-                .collect(),
-        };
-        super::from_extensions(&contributions)
+        cx.try_global::<extensions::Extensions>().map(|store| super::from_extensions(&store.catalog_agents())).unwrap_or_default()
     }
 
-    /// Reloads the catalog (and the ACP Registry, at most hourly) and every agent's state.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let catalog = Self::extension_agents(cx);
         let installs = self.installs.clone();
-        let fetch = self.fetch_registry;
+        self.version_check = None;
         self.loading = Some(cx.spawn(async move |this, cx| {
-            let registry = if fetch { load_registry(installs.as_ref().map(|installs| installs.dir.clone())).await } else { Vec::new() };
             let (agents, states, tools) = cx
                 .background_spawn(async move {
-                    let agents = super::merge(catalog, registry);
+                    let mut agents = catalog;
+                    if let Some(installs) = &installs {
+                        add_local_agents(&mut agents, installs);
+                    }
+                    #[cfg(not(target_family = "wasm"))]
+                    agents.retain(|agent| !crate::codex::is_codex(&agent.id) || agent.id == crate::codex::AGENT_ID);
                     let search_path = crate::acp::agents::search_path();
+                    #[cfg(not(target_family = "wasm"))]
+                    for agent in &mut agents {
+                        if let Some(native) = extensions::catalog::NATIVE_AGENTS.iter().find(|native| native.id == agent.id) {
+                            agent.install = None;
+                            agent.unavailable = Some(format!("Install {} and run {} in a terminal to sign in.", native.name, native.binary));
+                        }
+                    }
                     let tools = Tools::find(&search_path);
-                    let latest = if fetch { latest_versions(installs.as_deref(), &agents, &tools) } else { HashMap::new() };
                     let states = agents
                         .iter()
                         .map(|agent| {
+                            #[cfg(not(target_family = "wasm"))]
+                            if let Some(native) = extensions::catalog::NATIVE_AGENTS.iter().find(|native| native.id == agent.id) {
+                                let state = crate::acp::agents::find_on_path(native.binary, &search_path)
+                                    .map_or(InstallState::NotInstalled, InstallState::External);
+                                return (agent.id.clone(), state);
+                            }
                             let state = installs
                                 .as_ref()
-                                .map_or(InstallState::NotInstalled, |installs| installs.state(agent, &search_path, latest.get(&agent.id).map(String::as_str)));
+                                .map_or(InstallState::NotInstalled, |installs| installs.state(agent, &search_path, None));
                             (agent.id.clone(), state)
                         })
                         .collect::<HashMap<_, _>>();
+                    agents.retain(|agent| agent.source != super::Source::Local || states[&agent.id].is_installed());
                     (agents, states, tools)
                 })
                 .await;
             this.update(cx, |this, cx| {
                 // The labels read agents by id, without the registry: tell them what it loaded.
                 crate::acp::agents::set_registry_names(agents.iter().map(|agent| (agent.id.clone(), agent.name.clone())).collect());
+                extensions::set_local_agents(
+                    agents
+                        .iter()
+                        .filter(|agent| agent.source == super::Source::Local)
+                        .map(|agent| extensions::HostedAgent {
+                            id: agent.id.clone(),
+                            name: agent.name.clone(),
+                            description: agent.description.clone(),
+                            version: agent.available_version().map(str::to_string),
+                        })
+                        .collect(),
+                    cx,
+                );
                 this.agents = agents;
                 this.states = states;
                 this.tools = tools;
                 this.loading = None;
+                if this.check_versions {
+                    let agents = this.agents.clone();
+                    let tools = this.tools.clone();
+                    let installs = this.installs.clone();
+                    this.version_check = Some(cx.spawn(async move |this, cx| {
+                        let latest = cx.background_spawn(async move { latest_versions(installs.as_deref(), &agents, &tools) }).await;
+                        this.update(cx, |this, cx| {
+                            for (id, candidate) in latest {
+                                let Some(InstallState::Managed { version, update }) = this.states.get_mut(&id) else { continue };
+                                if version.iter().chain(update.iter()).all(|current| super::version_cmp(&candidate, current).is_gt()) {
+                                    *update = Some(candidate);
+                                }
+                            }
+                            cx.notify();
+                        }).ok();
+                    }));
+                }
                 cx.notify();
             })
             .ok();
@@ -201,6 +268,11 @@ impl AgentRegistry {
     pub fn install(&mut self, id: &str, cx: &mut Context<Self>) {
         let (Some(agent), Some(installs)) = (self.agent(id).cloned(), self.installs.clone()) else { return };
         if self.operations.contains_key(id) {
+            return;
+        }
+        if let Some(reason) = agent.install_issue(&self.tools, settings::get(cx)) {
+            self.errors.insert(id.to_string(), reason);
+            cx.notify();
             return;
         }
         let tools = self.tools.clone();
@@ -230,6 +302,9 @@ impl AgentRegistry {
                 if let (Some(agent), Some(installs)) = (this.agent(&id).cloned(), this.installs.clone()) {
                     // What just installed is the newest npm offered; the next refresh asks again.
                     let state = installs.state(&agent, &crate::acp::agents::search_path(), None);
+                    if agent.source == super::Source::Local && !state.is_installed() {
+                        this.refresh(cx);
+                    }
                     this.states.insert(id, state);
                 }
                 cx.notify();
@@ -276,30 +351,23 @@ fn latest_versions(installs: Option<&Installs>, agents: &[CatalogAgent], tools: 
     latest
 }
 
-/// The ACP Registry: the copy saved within the hour, else a fresh download (saved for next
-/// time), else an older copy. Empty when none of them is there.
-async fn load_registry(dir: Option<PathBuf>) -> Vec<CatalogAgent> {
-    let cache = dir.map(|dir| dir.join("registry.json"));
-    let cached = cache.as_ref().and_then(|cache| {
-        let age = std::fs::metadata(cache).ok()?.modified().ok()?.elapsed().unwrap_or(Duration::MAX);
-        Some((std::fs::read_to_string(cache).ok()?, age))
-    });
-    if let Some((body, age)) = &cached
-        && *age < Duration::from_secs(super::REFRESH_SECS)
-        && let Ok(agents) = super::parse_registry(body)
-    {
-        return agents;
-    }
-    let request = ai_providers::http::HttpRequest { url: super::REGISTRY_URL.into(), headers: Vec::new(), body: None };
-    if let Ok((_, value)) = ai_providers::http::json(request).await {
-        let body = value.to_string();
-        if let Ok(agents) = super::parse_registry(&body) {
-            if let Some(cache) = &cache {
-                let _ = cache.parent().map(std::fs::create_dir_all);
-                let _ = std::fs::write(cache, &body);
-            }
-            return agents;
+fn add_local_agents(agents: &mut Vec<CatalogAgent>, installs: &Installs) {
+    let known = crate::acp::agents::known_agents().iter().map(|agent| agent.id.to_string());
+    let managed = std::fs::read_dir(&installs.dir).into_iter().flatten().flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|id| super::is_valid_agent_id(id) && installs.installed(id).is_some());
+    for id in known.chain(managed) {
+        if agents.iter().any(|agent| agent.id == id) {
+            continue;
         }
+        agents.push(CatalogAgent {
+            extension_id: None,
+            name: crate::acp::agents::display_name(&id),
+            source: super::Source::Local,
+            description: None,
+            install: None,
+            unavailable: None,
+            id,
+        });
     }
-    cached.and_then(|(body, _)| super::parse_registry(&body).ok()).unwrap_or_default()
 }

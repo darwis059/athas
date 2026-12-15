@@ -8,7 +8,11 @@ publish.workspace = true
 [lib]
 path = "src/extensions.rs"
 
+[features]
+marketplace-preview = []
+
 [dependencies]
+sandbox.workspace = true
 paths.workspace = true
 web-time.workspace = true
 gpui.workspace = true
@@ -29,9 +33,15 @@ tar.workspace = true
 ureq = { workspace = true, features = ["rustls"] }
 tooling.workspace = true
 
+tempfile.workspace = true
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys = { workspace = true, features = ["Window", "Response", "Storage"] }
+
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
-tempfile.workspace = true
 
 [lints]
 workspace = true

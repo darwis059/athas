@@ -17,16 +17,17 @@ mod command_surface;
 mod commands;
 mod detached;
 mod extension_contributions;
+mod menu_model;
 mod menus;
 mod agent_commands;
 mod more_commands;
-mod project_dashboard;
 mod navigation;
 mod dock;
 #[cfg(not(target_family = "wasm"))]
 // The session browser's controls wait for the browser tab to take the session's servers.
 #[allow(dead_code)]
 mod session_browser;
+mod session_folders;
 mod shortcuts_dialog;
 mod folder_picker;
 mod git_commands;
@@ -80,6 +81,7 @@ actions!(
         ToggleSidebar,
         ToggleTerminal,
         NewSession,
+        NewSessionFolder,
         OpenProject,
         OpenRemote,
         CloseTab,
@@ -130,6 +132,7 @@ actions!(
         SendFeedback,
         ToggleAccountMenu,
         ShowSkills,
+        ShowMemory,
         Quit,
         ShowProjectPicker,
         NewProject,
@@ -155,6 +158,7 @@ const COMMANDS: fn(&mut App) = |cx| {
     keymap::register(cx, "workbench.newTab", NewSession);
     keymap::register(cx, "workbench.agentLauncher", NewSession);
     keymap::register(cx, "agent.newChat", NewChat);
+    keymap::register(cx, "agent.newSessionFolder", NewSessionFolder);
     keymap::register(cx, "ai.showAgentSessions", ShowAgents);
     keymap::register(cx, "workbench.toggleSidebar", ToggleSidebar);
     keymap::register(cx, "workbench.toggleTerminal", ToggleTerminal);
@@ -235,32 +239,9 @@ const COMMANDS: fn(&mut App) = |cx| {
     keymap::register(cx, "help.reportBug", ReportBug);
     keymap::register(cx, "ai.reviewPendingAgentChanges", agent_ui::review::ReviewAgentChanges);
     keymap::register(cx, "ai.openSkills", ShowSkills);
+    keymap::register(cx, "ai.openMemory", ShowMemory);
     keymap::register(cx, "editor.inlineEdit", editor::InlineEdit);
 };
-
-/// Titles for commands of this build that the web workbench does not have.
-pub(crate) fn extra_command_info(id: &str) -> Option<(&'static str, &'static str, &'static str, ui::IconName)> {
-    match id {
-        "agent.newChat" => Some(("New Chat", "Agent", "Start a chat outside any project", ui::IconName::ChatBubbleText)),
-        "workbench.togglePaneMaximize" => Some(("Toggle Maximized Pane", "View", "Give the editor area the whole window", ui::IconName::ArrowsOut)),
-        "remote.connect" => Some(("Open Remote…", "File", "Open a folder on a server over SSH", ui::IconName::Remote)),
-        "project.close" => Some(("Close Project", "File", "Close the project in front", ui::IconName::X)),
-        "project.remove" => Some(("Remove Project from Athas", "File", "Close the project in front and forget it", ui::IconName::Trash)),
-        "help.shortcuts" => Some(("Keyboard Shortcuts", "Help", "The keys this window answers", ui::IconName::Keyboard)),
-        "workbench.closeWindow" => Some(("Close Window", "Workbench", "Close this window", ui::IconName::X)),
-        "cli.uninstallTerminalCommand" => Some(("CLI: Uninstall Terminal Command", "CLI", "Remove the athas command from your PATH", ui::IconName::TerminalWindow)),
-        "app.checkForUpdates" => Some(("Check for Updates", "Application", "Look for a newer Athas", ui::IconName::Download)),
-        "app.downloadUpdate" => Some(("Download Update", "Application", "Download the update a check found", ui::IconName::Download)),
-        "app.viewReleaseNotes" => Some(("View Release Notes", "Application", "What changed in the latest release", ui::IconName::Megaphone)),
-        "ai.searchHistory" => Some(("Search Session History", "Agent", "Find a past agent session", ui::IconName::History)),
-        "run.showActions" => Some(("Run Script or Task", "Run", "Run one of the project's scripts in a terminal", ui::IconName::Play)),
-        "notifications.clear" => Some(("Clear Notifications", "View", "Forget every notification", ui::IconName::Trash)),
-        "help.documentation" => Some(("Documentation", "Help", "Open the Athas documentation", ui::IconName::BookOpen)),
-        "help.changelog" => Some(("Changelog", "Help", "What changed in each release", ui::IconName::Megaphone)),
-        "help.reportBug" => Some(("Report a Bug", "Help", "Open a bug report on GitHub", ui::IconName::Bug)),
-        _ => None,
-    }
-}
 
 /// Where browser tabs report their frames.
 fn browser_frame_tracker() -> Option<impl IntoElement> {
@@ -282,6 +263,13 @@ pub fn init(cx: &mut App) {
     extension_contributions::init(cx);
     claude_ide_hooks::init(cx);
     COMMANDS(cx);
+    #[cfg(debug_assertions)]
+    cx.defer(|cx| {
+        let undescribed = keymap::undescribed_commands(cx);
+        if !undescribed.is_empty() {
+            eprintln!("commands: no assets/keymaps/commands.json entry for {undescribed:?}");
+        }
+    });
     more_commands::register(cx);
     agent_commands::register(cx);
     git_commands::register(cx);
@@ -337,7 +325,6 @@ pub fn reload_keymap(cx: &mut App) {
 /// Applies the theme the settings ask for: the light or dark one of the system's appearance
 /// while syncing with the system, otherwise the chosen theme.
 pub fn apply_theme(appearance: Appearance, cx: &mut App) {
-    sync_glass(cx);
     let settings = settings::get(cx);
     let id = if settings.sync_system_theme {
         match appearance {
@@ -352,29 +339,6 @@ pub fn apply_theme(appearance: Appearance, cx: &mut App) {
     let target = theme::registry(cx).get(&id).map_or(appearance, |theme| theme.appearance);
     // Includes the themes installed extensions contribute.
     extensions::init_theme(cx, Some(&id), target, accent);
-}
-
-/// Window transparency as the settings and the system ask for it (`syncEffectiveWindowTransparency`):
-/// the Glass setting, unless the system reduces transparency, on macOS and Windows.
-pub fn sync_glass(cx: &mut App) -> bool {
-    let requested = cx.try_global::<settings::SettingsStore>().is_some_and(|_| settings::get(cx).window_transparency);
-    let platform = matches!(Platform::current(), Platform::Mac | Platform::Windows);
-    // A launch that follows one which never quit opens opaque, whatever the setting says: a
-    // blurred window is drawn through the compositor, and that is what the crash reports from
-    // older integrated graphics name (#854). The setting is left alone, so the next clean start
-    // has glass back.
-    let on = requested && platform && !theme::accessibility(cx).reduce_transparency && !glass_withheld();
-    theme::set_glass(cx, on)
-}
-
-/// Whether glass is being held back after a launch that did not finish.
-pub fn glass_withheld() -> bool {
-    paths::safe_start::recovering()
-}
-
-/// The window's material: the desktop blurred through it with glass on, else opaque.
-pub fn background_appearance(cx: &App) -> gpui::WindowBackgroundAppearance {
-    if theme::glass(cx) { gpui::WindowBackgroundAppearance::Blurred } else { gpui::WindowBackgroundAppearance::Opaque }
 }
 
 pub fn apply_ui_settings(cx: &mut App) {
@@ -430,6 +394,24 @@ impl Platform {
 
 /// How long the workspace state waits for the changes to stop before it is written.
 const SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// What a session's menu says when it has done something quietly: copied, exported. It goes in
+/// the Athas history like any other notice, so a toast that was missed is still somewhere.
+fn session_notice(cx: &mut App, message: &'static str, description: Option<SharedString>) {
+    notifications::notify(cx, notifications::NotificationKind::Success, notifications::NotificationCategory::Athas, message, description, None);
+}
+
+/// The file an exported conversation is offered as: the session's title, with everything a file
+/// name cannot hold replaced, and `.md` on the end. A session with no title of its own falls back
+/// to a plain name rather than offering a file called `.md`.
+fn export_file_name(title: &str) -> String {
+    let stem: String = title
+        .chars()
+        .map(|character| if character.is_alphanumeric() || matches!(character, ' ' | '-' | '_') { character } else { '-' })
+        .collect();
+    let stem = stem.trim().trim_matches('-').trim();
+    if stem.is_empty() { "conversation.md".to_string() } else { format!("{stem}.md") }
+}
 /// How wide the secondary column opens beside the sidebar.
 const SECONDARY_WIDTH: f32 = 320.;
 const SECONDARY_MIN_WIDTH: f32 = 260.;
@@ -536,15 +518,12 @@ pub struct Workbench {
     /// Per editor (by entity), dropped with its view in `sync_centre_views`.
     lsp_subscriptions: Vec<(gpui::EntityId, Subscription)>,
     pub(crate) session_panes: std::collections::HashMap<String, crate::dock::SessionPanes>,
-    pub(crate) pending_selections: std::collections::HashMap<String, crate::agent_commands::PendingSelection>,
-    /// Outside sessions to take over once their view exists: the agent's session id and when the
-    /// agent last touched it (Unix ms, 0 when unknown).
-    pub(crate) pending_imports: std::collections::HashMap<String, (String, u64)>,
     /// The session whose composer takes the keyboard once its view is in front: a session opened
     /// from anywhere but its own tab (the sidebar, a menu, Cmd-N). A view built for the group in
     /// front is focused as it is made, but a session that already has one -- an unused session
     /// started again, or one opened a second time -- is not.
     pub(crate) pending_session_focus: Option<SessionId>,
+    sign_in_dismissed: bool,
     account_menu: Option<(Entity<account::AccountMenu>, Vec<Subscription>)>,
     /// Where and when a press outside closed the account menu: the press on its trigger closes it
     /// first, and the click after it must not open it again.
@@ -556,8 +535,6 @@ pub struct Workbench {
     pub(crate) secondary_scroll: gpui::ScrollHandle,
     /// What the next team session tab opens to do: a review or a hand-off.
     pending_team_send: Option<collaboration::SendTo>,
-    /// The agent History shows when it opens next (AI: Import Agent Session).
-    pub(crate) pending_history_agent: Option<Option<String>>,
     /// Terminals on their way into an editor tab, by the tab's id: one dragged out of the bottom
     /// pane, or the command a new one runs.
     pending_terminals: HashMap<String, centre_views::PendingTerminal>,
@@ -599,6 +576,13 @@ pub struct Workbench {
     pub(crate) expanded_session_lists: std::collections::HashMap<String, usize>,
     /// What the Sessions list is narrowed to, from the sidebar's Filter menu.
     pub(crate) session_filter: crate::sidebar::SessionFilter,
+    /// The session folder whose row is being renamed, and its field.
+    pub(crate) folder_rename: Option<(String, Entity<ui::TextInput>, Subscription, std::time::Instant)>,
+    /// The folder a row is being held over, so it marks itself as where the drop would land.
+    pub(crate) folder_drop: Option<String>,
+    /// That same folder while it is shut, and the task that opens it if the row rests there: a
+    /// folder opens under what is being dragged into it, as a spring-loaded folder does.
+    pub(crate) folder_spring: Option<(String, gpui::Task<()>)>,
     /// The device whose row in the Devices panel is being renamed, and its field.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) device_rename: Option<(String, Entity<ui::TextInput>, Subscription, std::time::Instant)>,
@@ -633,7 +617,8 @@ impl Workbench {
                 }
             })
             .unwrap_or_default();
-        let (state, repaired) = repair_session_titles(state);
+        let (mut state, repaired) = repair_session_titles(state);
+        state.restore_draft();
         let this = Self::with_state(state, store, window, cx);
         if repaired {
             this.save();
@@ -658,19 +643,12 @@ impl Workbench {
         // Another window of the tab group may have changed while this one was behind it.
         windows::set_front_window(window.window_handle().window_id(), cx);
         windows::set_toast_window(window.window_handle().window_id(), cx);
-        window.set_background_appearance(background_appearance(cx));
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 if theme::refresh_accessibility(cx) {
                     let appearance = if this.follow_system_appearance { appearance_of(window.appearance()) } else { cx.theme().appearance };
                     apply_theme(appearance, cx);
-                    cx.defer(|cx| {
-                        let appearance = background_appearance(cx);
-                        for handle in cx.windows() {
-                            handle.update(cx, |_, window, _| window.set_background_appearance(appearance)).ok();
-                        }
-                        cx.refresh_windows();
-                    });
+                    cx.refresh_windows();
                 }
                 windows::set_front_window(window.window_handle().window_id(), cx);
                 windows::set_toast_window(window.window_handle().window_id(), cx);
@@ -727,6 +705,9 @@ impl Workbench {
             this.open_pending_command_lists(window, cx);
         })
         .detach();
+        if let Some(account) = account::AccountStore::global(cx) {
+            cx.observe(&account, |_, _, cx| cx.notify()).detach();
+        }
         cx.observe_global::<notifications::Notifications>(|this, cx| {
             this.time_toasts(cx);
             cx.notify();
@@ -739,19 +720,18 @@ impl Workbench {
                 cx.theme().appearance
             };
             let before = cx.theme().id.clone();
-            let glass_before = theme::glass(cx);
             apply_theme(appearance, cx);
-            window.set_background_appearance(background_appearance(cx));
             apply_ui_settings(cx);
             if !this.tool_available(this.state.layout.sidebar_view, cx) {
                 this.state.layout.sidebar_view = SidebarView::Files;
                 this.save();
             }
+            crate::menus::settings_changed(cx);
             let preset = settings::get(cx).keybinding_preset.clone();
             if cx.try_global::<keymap::ActiveKeymap>().is_some_and(|active| active.preset != preset) {
                 reload_keymap(cx);
             }
-            if cx.theme().id != before || theme::glass(cx) != glass_before {
+            if cx.theme().id != before {
                 cx.refresh_windows();
             }
             cx.notify();
@@ -813,15 +793,13 @@ impl Workbench {
             completion_status: cx.new(agent_ui::tab_completion::CompletionStatusItem::new),
             lsp_subscriptions: Vec::new(),
             session_panes: Default::default(),
-            pending_selections: Default::default(),
-            pending_imports: Default::default(),
             pending_session_focus: None,
             account_menu: None,
+            sign_in_dismissed: false,
             account_menu_pressed: None,
             secondary: None,
             secondary_scroll: gpui::ScrollHandle::new(),
             pending_team_send: None,
-            pending_history_agent: None,
             pending_terminals: HashMap::new(),
             next_terminal_tab: 0,
             close_guard: Default::default(),
@@ -843,6 +821,9 @@ impl Workbench {
             session_rename: None,
             expanded_session_lists: Default::default(),
             session_filter: Default::default(),
+            folder_rename: None,
+            folder_drop: None,
+            folder_spring: None,
             #[cfg(not(target_family = "wasm"))]
             device_rename: None,
             save_task: None,
@@ -852,12 +833,14 @@ impl Workbench {
             // (a tab closes, a panel goes away), take it back right here.
             _focus_lost: cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)),
         };
-        // Settings had a tab of its own for a while, and cloud agents a screen; a saved workspace
-        // may still hold either. Neither has a view any more, so drop the tab rather than leave
+        // Settings had a tab of its own for a while, cloud agents a screen, and the chats a
+        // History screen before quick open's Agents section took it over; a saved workspace may
+        // still hold any of them. None has a view any more, so drop the tab rather than leave
         // one that draws nothing.
         this.state.close_resource("settings", "settings");
         this.state.close_resource_kind("cloud-runs");
         this.state.close_resource_kind("cloud-run");
+        this.state.close_resource_kind("history");
         this.publish_projects(cx);
         this.observe_ui_extensions(window, cx);
         this
@@ -921,18 +904,38 @@ impl Workbench {
         self.state.limit_tabs(max_tabs, |tab| {
             open.iter().any(|(group, open)| open == tab && dirty.contains(&centre_views::view_key(*group, tab)))
         });
+        // A window with no tabs has nothing to do with itself: the session ⌘N would have
+        // started takes the place of the last tab to close, so closing everything lands on a
+        // new session rather than on an empty centre.
+        let emptied = front.is_some_and(|(_, open)| open > 0) && self.state.focused_tabs().is_none_or(|tabs| tabs.tabs.is_empty());
+        if emptied && self.state.session_draft().is_none() && self.onboarding.is_none() && self.tool_available(SidebarView::Agents, cx) {
+            let project = self.state.active_project.clone();
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                weak.update(cx, |this, cx| {
+                    if this.state.session_draft().is_none() && this.state.focused_tabs().is_none_or(|tabs| tabs.tabs.is_empty()) {
+                        this.start_session(project, cx);
+                    }
+                })
+                .ok();
+            });
+        }
         self.save_soon(cx);
         self.publish_projects(cx);
         cx.notify();
     }
 
-    /// The editor of the file tab in front.
-    /// The view of the tab in front of the focused group, once it has been drawn.
+    /// The view in front of the focused group, once it has been drawn.
     pub fn active_centre_view(&self) -> Option<gpui::AnyView> {
+        Some(self.front_centre_view()?.view.clone())
+    }
+
+    fn front_centre_view(&self) -> Option<&centre_views::CentreView> {
+        if !self.state.bottom_focused && let Some(id) = self.state.session_draft() {
+            return self.centre_views.get(&format!("session:{}", id.0));
+        }
         let panes = self.state.focused_panes()?;
-        let group = panes.group(panes.active)?;
-        let item = group.tabs.active_item()?;
-        Some(self.centre_views.get(&centre_views::view_key(group.id, item))?.view.clone())
+        self.centre_views.get(&centre_views::view_key(panes.active, panes.active_set().active_item()?))
     }
 
     fn active_editor(&self) -> Option<Entity<editor::Editor>> {
@@ -1431,21 +1434,38 @@ impl Workbench {
         }
     }
 
+    /// New Session Folder: makes one in the list the sidebar shows and puts its name under a
+    /// field, where it is named in place.
+    fn new_session_folder_action(&mut self, _: &NewSessionFolder, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_session_folder(window, cx);
+    }
+
     fn new_session(&mut self, _: &NewSession, window: &mut Window, cx: &mut Context<Self>) {
         // Cmd-T and Cmd-N in a terminal open another terminal (`terminal.new`).
         if self.focused_terminal(window, cx).is_some() {
             window.dispatch_action(Box::new(terminal_view::NewTerminal), cx);
             return;
         }
+        // With AI off there is no session to start, so the shortcut keeps its other meaning: a
+        // new file.
+        if !self.tool_available(SidebarView::Agents, cx) {
+            window.dispatch_action(Box::new(crate::more_commands::NewFile), cx);
+            return;
+        }
         self.start_session(self.state.active_project.clone(), cx);
     }
 
     fn start_session(&mut self, project: Option<ProjectId>, cx: &mut Context<Self>) {
-        self.centre_maximized = false;
         let agent = self.new_session_agent(cx);
+        self.start_agent_draft(project, &agent, cx);
+    }
+
+    fn start_agent_draft(&mut self, project: Option<ProjectId>, agent: &str, cx: &mut Context<Self>) {
+        self.centre_maximized = false;
+        self.onboarding_reopened = false;
         let mut started = None;
         self.update_state(cx, |state| {
-            started = Some(state.new_session(project, &agent));
+            started = Some(state.start_draft(project, agent));
         });
         self.pending_session_focus = started;
     }
@@ -1615,7 +1635,23 @@ impl Workbench {
         });
     }
 
-    fn open_session(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn start_prompt(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        if !self.tool_available(SidebarView::Agents, cx) {
+            return Err("AI features are disabled".into());
+        }
+        let agent = self.new_session_agent(cx);
+        let mut started = None;
+        self.update_state(cx, |state| {
+            started = Some(state.new_session(state.active_project.clone(), &agent));
+        });
+        let id = started.ok_or("Could not start a session")?;
+        let view = self.ensure_session_view(&id, window, cx).ok_or("Could not open the agent")?;
+        self.pending_session_focus = Some(id);
+        view.update(cx, |session, cx| session.send(prompt, cx));
+        Ok(())
+    }
+
+    pub fn open_session(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
         if Self::is_narrow(window) {
             self.sidebar_overlay_open = false;
         }
@@ -1627,6 +1663,13 @@ impl Workbench {
         // Cmd-W in a terminal closes that terminal (`terminal.close`), not the tab behind it.
         if self.focused_terminal(window, cx).is_some() {
             window.dispatch_action(Box::new(terminal_view::CloseTerminal), cx);
+            return;
+        }
+        if !self.state.bottom_focused && self.state.session_draft().is_some() {
+            if let Some(index) = self.state.focused_tabs().and_then(|tabs| tabs.tabs.len().checked_sub(1)) {
+                self.update_state(cx, |state| state.activate_tab(index));
+                self.focus_front_tab(window, cx);
+            }
             return;
         }
         if let Some(index) = self.state.focused_tabs().and_then(|tabs| tabs.active) {
@@ -1713,6 +1756,7 @@ impl Workbench {
             .iter()
             .map(|(terminal, _)| terminal.clone())
             .chain(self.session_panes.values().filter_map(|panes| panes.terminal_panel()))
+            .chain(self.front_session_view().and_then(|session| session.read(cx).visible_session_terminal()))
             .find(|terminal| terminal.focus_handle(cx).contains_focused(window, cx))
     }
 
@@ -1761,9 +1805,7 @@ impl Workbench {
     /// The view of the tab in front of the focused group: the bottom pane's groups while they
     /// hold the keyboard, else the centre's.
     fn front_tab_focus(&self) -> Option<FocusHandle> {
-        let group = self.state.focused_panes()?.active;
-        let item = self.state.focused_tabs()?.active_item()?;
-        self.centre_views.get(&crate::centre_views::view_key(group, item))?.focus.clone()
+        self.front_centre_view()?.focus.clone()
     }
 
     /// Puts the keyboard back in a surface after an overlay closes or the view holding it goes
@@ -1876,9 +1918,9 @@ impl Workbench {
         let panel = self.render_secondary_panel(cx)?;
         let resizing = matches!(self.drag, Some(Drag::Secondary { .. }));
         let line = if resizing { cx.theme().colors.primary } else { cx.theme().colors.border_strong };
-        // The hairline is always there, as the sidebar's is: the column has no surface of its
-        // own, so without it there is nothing between it and the centre.
-        let hairline = cx.theme().colors.divider;
+        // Like the sidebar, the column sits on the window plane beside the rail: the centre's
+        // border divides them, so the resize edge draws no line of its own.
+        let hairline = gpui::transparent_black();
         Some(
             div()
                 .flex()
@@ -2231,6 +2273,13 @@ impl Workbench {
             notifications::info(cx, "Open a session to share it");
             return;
         };
+        self.share_session_by_id(&session.id, window, cx);
+    }
+
+    /// Shares a session named by its row, which need not be the one in front: the draft is read
+    /// from the history on disk, as the share dialog's own refresh does.
+    pub(crate) fn share_session_by_id(&mut self, id: &SessionId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.state.session(id).cloned() else { return };
         let Some(draft) = agent_ui::persistence::sessions_dir()
             .and_then(|dir| collaboration::sharing::agent_draft_from_disk(&dir, &session.id.0, &session.title))
         else {
@@ -2239,6 +2288,76 @@ impl Workbench {
         };
         let dialog = cx.new(|cx| collaboration::ShareDialog::new(draft, window, cx));
         self.open_modal(dialog, window, cx);
+    }
+
+    /// A session's history as markdown, read from disk. `None` when the session has no history
+    /// yet, so a row that cannot produce one says so rather than writing an empty file.
+    fn session_markdown(&self, id: &SessionId) -> Option<String> {
+        let session = self.state.session(id)?;
+        let dir = agent_ui::persistence::sessions_dir()?;
+        let transcript = agent_ui::persistence::load(&dir, &id.0)?;
+        if transcript.entries.is_empty() {
+            return None;
+        }
+        let running = session.status == workspace::SessionStatus::Running;
+        Some(agent_ui::session_commands::format_transcript(session.title.trim(), &transcript, running))
+    }
+
+    /// Copy as Markdown: the whole conversation on the clipboard, the same text Open as Markdown
+    /// puts in a tab.
+    fn copy_session_markdown(&mut self, id: &SessionId, cx: &mut Context<Self>) {
+        match self.session_markdown(id) {
+            Some(markdown) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(markdown));
+                session_notice(cx, "Conversation copied", None);
+            }
+            None => {
+                notifications::info(cx, "This session has nothing to copy yet");
+            }
+        }
+    }
+
+    /// Export…: the same markdown, written wherever the save panel is pointed.
+    fn export_session(&mut self, id: &SessionId, cx: &mut Context<Self>) {
+        let Some(markdown) = self.session_markdown(id) else {
+            notifications::info(cx, "This session has nothing to export yet");
+            return;
+        };
+        let name = self.state.session(id).map(|session| session.title.trim().to_string()).unwrap_or_default();
+        let name = export_file_name(&name);
+        // The home folder where there is one; the web build has none, and the save panel there
+        // takes the path it is given as a name only.
+        let home = crate::project_picker::home_directory();
+        let directory = if home.is_empty() { std::path::PathBuf::from(".") } else { std::path::PathBuf::from(home) };
+        let path = cx.prompt_for_new_path(&directory, Some(&name));
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(path))) = path.await else { return };
+            let written = std::fs::write(&path, markdown);
+            cx.update(|cx| match written {
+                Ok(()) => {
+                    let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
+                    session_notice(cx, "Conversation exported", name.map(Into::into));
+                }
+                Err(error) => {
+                    notifications::error(cx, "Could not export the conversation", Some(format!("{error:#}").into()));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Forks a session named by its row: its history up to now becomes a new session of the same
+    /// agent, so this one can be left where it is. The transcript is the one on disk, which is
+    /// what a session that is not open has.
+    fn fork_session_by_id(&mut self, id: &SessionId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.state.session(id).cloned() else { return };
+        let transcript = agent_ui::persistence::sessions_dir().and_then(|dir| agent_ui::persistence::load(&dir, &id.0));
+        let Some(transcript) = transcript.filter(|transcript| !transcript.entries.is_empty()) else {
+            notifications::info(cx, "This session has nothing to fork yet");
+            return;
+        };
+        let title = agent_ui::summary::fork_title(&session.title);
+        self.fork_session(id, &title, &transcript, window, cx);
     }
 
     /// Shares the file in front, or its selected code, to the web (`shareEditor`).
@@ -2485,6 +2604,15 @@ impl Workbench {
                     }
                 })
                 .into(),
+            MenuItem::new("New folder")
+                .icon(ui::IconName::FolderPlus)
+                .on_select({
+                    let weak = weak.clone();
+                    move |window, cx| {
+                        weak.update(cx, |this, cx| this.new_session_folder(window, cx)).ok();
+                    }
+                })
+                .into(),
         ];
         if let Some(project) = project.filter(|project| !project.is_remote()) {
             let path = project.path.clone();
@@ -2499,9 +2627,32 @@ impl Workbench {
                     .into()
             };
             entries.push(MenuEntry::Separator);
+            entries.push(tool("Memory", ui::IconName::Brain, agent_ui::memory::RESOURCE_KIND, "Memory"));
             entries.push(tool("Skills", ui::IconName::BookOpen, agent_ui::skills::RESOURCE_KIND, "Skills"));
-            entries.push(tool("History", ui::IconName::History, "history", "History"));
         }
+        // History is quick open's Agents section: every chat is already listed there, under the
+        // search that finds them, so there is no second list of chats to keep in step with it.
+        {
+            entries.push(
+                MenuItem::new("History")
+                    .icon(ui::IconName::History)
+                    .on_select({
+                        let weak = weak.clone();
+                        move |window, cx| {
+                            weak.update(cx, |this, cx| this.quick_open_at(Some(palette::QuickOpenSection::Agents), window, cx)).ok();
+                        }
+                    })
+                    .into(),
+            );
+        }
+        entries.push(
+            MenuItem::new("Archived")
+                .icon(ui::IconName::Archive)
+                .on_select(move |window, cx| {
+                    weak.update(cx, |this, cx| this.toggle_secondary(crate::secondary::Secondary::Archived, window, cx)).ok();
+                })
+                .into(),
+        );
         entries
     }
 
@@ -2509,18 +2660,7 @@ impl Workbench {
         let weak = cx.weak_entity();
         let Some(project) = self.state.project(id).cloned() else { return Vec::new() };
         let path = project.path.clone();
-        let mut entries: Vec<MenuEntry> = vec![
-            MenuItem::new("Open dashboard")
-                .icon(ui::IconName::Folder)
-                .on_select({
-                    let weak = weak.clone();
-                    let id = id.clone();
-                    move |_, cx| {
-                        weak.update(cx, |this, cx| this.update_state(cx, |state| state.open_project_dashboard(&id))).ok();
-                    }
-                })
-                .into(),
-        ];
+        let mut entries: Vec<MenuEntry> = Vec::new();
         if !project.is_remote() && self.platform != Platform::Web {
             let path = path.clone();
             entries.push(
@@ -2573,14 +2713,22 @@ impl Workbench {
     }
 
     /// A session's actions (`SessionSidebarRow`): its More actions menu (`context` false) holds
-    /// Open in New Window, Pin, Rename, Archive and Delete; the right-click menu leads with Open,
-    /// and while the session is in another window only Open and Open in New Window work.
+    /// Open in New Window, Fork, Pin, Rename and Mark as Unread; then what the conversation can
+    /// be turned into -- Copy as Markdown, Copy Working Directory, Export and Share -- then Move
+    /// to Project, Archive and Delete. The right-click menu leads with Open, and while the
+    /// session is in another window only Open and Open in New Window work.
+    ///
+    /// Each row carries the letter that picks it while the menu is open (`MenuItem::key`), so the
+    /// common ones are one keystroke from the menu being up.
     fn session_menu_entries(&self, id: &SessionId, context: bool, cx: &mut Context<Self>) -> Vec<MenuEntry> {
         let weak = cx.weak_entity();
         let Some(session) = self.state.session(id) else { return Vec::new() };
         let pinned = session.pinned;
         let archived = session.archived_at.is_some();
         let title = session.title.clone();
+        let unread = session.unread;
+        let in_front = self.state.focused_session().is_some_and(|front| front.id == *id);
+        let workspace_path = session.workspace_path.clone();
         let elsewhere = context && crate::detached::session_is_detached(&id.0, cx);
         let item = |label: &'static str, icon: ui::IconName, change: fn(&mut WorkspaceState, &SessionId)| {
             let weak = weak.clone();
@@ -2589,19 +2737,77 @@ impl Workbench {
                 weak.update(cx, |this, cx| this.update_state(cx, |state| change(state, &id))).ok();
             })
         };
+        // What the conversation itself can be turned into: these read the history from disk, so
+        // they work on a row whose session is not open.
+        let act = |label: &'static str, icon: ui::IconName, key: char, run: fn(&mut Self, &SessionId, &mut Window, &mut Context<Self>)| {
+            let weak = weak.clone();
+            let id = id.clone();
+            MenuItem::new(label).icon(icon).key(key).disabled(elsewhere).on_select(move |window, cx| {
+                weak.update(cx, |this, cx| run(this, &id, window, cx)).ok();
+            })
+        };
         let new_window = {
             let weak = weak.clone();
             let id = id.clone();
-            MenuItem::new("Open in New Window").icon(ui::IconName::WindowExpand).on_select(move |_, cx| {
+            MenuItem::new("Open in New Window").icon(ui::IconName::WindowExpand).key('w').on_select(move |_, cx| {
                 weak.update(cx, |this, cx| this.move_session_to_new_window(&id, cx)).ok();
             })
         };
         let rename = {
             let weak = weak.clone();
             let id = id.clone();
-            MenuItem::new("Rename").icon(ui::IconName::PencilLine).disabled(elsewhere).on_select(move |window, cx| {
+            MenuItem::new("Rename").icon(ui::IconName::PencilLine).key('r').disabled(elsewhere).on_select(move |window, cx| {
                 weak.update(cx, |this, cx| this.start_session_rename(&id, window, cx)).ok();
             })
+        };
+        // The folder the session works in, for pasting into a terminal. A chat that belongs to no
+        // folder has nothing to copy, so the row is disabled rather than copying an empty string.
+        let copy_directory = {
+            let path = workspace_path.clone();
+            MenuItem::new("Copy Working Directory")
+                .icon(ui::IconName::FolderOpen)
+                .key('d')
+                .disabled(elsewhere || path.is_none())
+                .on_select(move |_, cx| {
+                    let Some(path) = path.clone() else { return };
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(path));
+                    session_notice(cx, "Working directory copied", None);
+                })
+        };
+        // Move to Project lists the projects the workspace knows, with the one the session is
+        // already in marked, and "No Project" for a chat that belongs to none.
+        let move_to_project = {
+            let current = session.project.clone();
+            let mut rows: Vec<MenuEntry> = Vec::new();
+            let row = |label: String, project: Option<workspace::ProjectId>, checked: bool| {
+                let weak = weak.clone();
+                let id = id.clone();
+                MenuItem::new(label).checked(checked).on_select(move |_, cx| {
+                    let project = project.clone();
+                    let id = id.clone();
+                    weak.update(cx, |this, cx| this.update_state(cx, |state| state.set_session_project(&id, project.clone()))).ok();
+                })
+            };
+            rows.push(row("No Project".to_string(), None, current.is_none()).into());
+            if !self.state.projects.is_empty() {
+                rows.push(MenuEntry::Separator);
+            }
+            for project in &self.state.projects {
+                rows.push(row(project.name.clone(), Some(project.id.clone()), current.as_ref() == Some(&project.id)).into());
+            }
+            // The project it is in already, on the row itself, so the menu answers "which one?"
+            // without the fly-out having to be opened.
+            let current_name = current
+                .as_ref()
+                .and_then(|project| self.state.project(project))
+                .map(|project| project.name.clone())
+                .unwrap_or_else(|| "None".to_string());
+            MenuItem::new("Move to Project")
+                .icon(ui::IconName::Folder)
+                .value(current_name)
+                .disabled(elsewhere)
+                .submenu(rows)
+                .searchable_submenu("Search projects…", "No projects")
         };
         let delete = {
             let weak = weak.clone();
@@ -2621,16 +2827,33 @@ impl Workbench {
             entries.push(item("Open", ui::IconName::ChatBubbleText, |state, id| state.open_session(id)).disabled(false).into());
         }
         entries.push(new_window.into());
+        entries.push(act("Fork", ui::IconName::GitBranch, 'f', |this, id, window, cx| this.fork_session_by_id(id, window, cx)).into());
         entries.push(if pinned {
-            item("Unpin", ui::IconName::PinSlash, |state, id| state.set_session_pinned(id, false)).into()
+            item("Unpin", ui::IconName::PinSlash, |state, id| state.set_session_pinned(id, false)).key('p').into()
         } else {
-            item("Pin", ui::IconName::Pin, |state, id| state.set_session_pinned(id, true)).into()
+            item("Pin", ui::IconName::Pin, |state, id| state.set_session_pinned(id, true)).key('p').into()
         });
         entries.push(rename.into());
+        // Marking the session in front unread would be undone by the frame after it, so the row
+        // is there and disabled rather than missing: the menu keeps its shape between sessions.
+        entries.push(
+            item("Mark as Unread", ui::IconName::CircleDot, |state, id| state.set_session_unread(id, true))
+                .key('u')
+                .disabled(elsewhere || unread || in_front)
+                .into(),
+        );
+        entries.push(MenuEntry::Separator);
+        entries.push(act("Copy as Markdown", ui::IconName::Copy, 'm', |this, id, _, cx| this.copy_session_markdown(id, cx)).into());
+        entries.push(copy_directory.into());
+        entries.push(act("Export…", ui::IconName::Download, 'e', |this, id, _, cx| this.export_session(id, cx)).into());
+        entries.push(act("Share…", ui::IconName::Upload, 's', |this, id, window, cx| this.share_session_by_id(id, window, cx)).into());
+        entries.push(MenuEntry::Separator);
+        entries.push(move_to_project.into());
+        entries.extend(self.move_to_folder_entry(id, elsewhere, cx).map(MenuEntry::from));
         entries.push(if archived {
-            item("Restore", ui::IconName::ArrowCounterClockwise, |state, id| state.archive_session(id, false)).into()
+            item("Restore", ui::IconName::ArrowCounterClockwise, |state, id| state.archive_session(id, false)).key('a').into()
         } else {
-            item("Archive", ui::IconName::Archive, |state, id| state.archive_session(id, true)).into()
+            item("Archive", ui::IconName::Archive, |state, id| state.archive_session(id, true)).key('a').into()
         });
         entries.push(MenuEntry::Separator);
         entries.push(delete.into());
@@ -2738,12 +2961,6 @@ impl Render for Workbench {
         self.publish_editor_index(window, cx);
         let theme = cx.theme().clone();
         let narrow = Self::is_narrow(window);
-        let fade_plane = if narrow && (self.sidebar_overlay_open || self.secondary.is_some()) {
-            theme.colors.surface
-        } else {
-            theme.colors.background
-        };
-        ui::set_sidebar_fade_plane(cx, fade_plane);
         // A full-screen editor group takes the whole workbench, sidebars included.
         let pane_fullscreen = self
             .fullscreen_group
@@ -2774,14 +2991,44 @@ impl Render for Workbench {
             .child(self.render_title_leading(sidebar_column, traffic_lights, window, cx))
             .child(div().flex_1().min_w_0())
             .children(self.render_title_trailing(cx))
+            .children(self.render_title_sign_in(cx))
             .children(self.render_window_controls(window, cx));
         let title_row = self.drag_region(title_row, cx);
-        // The sidebar and the centre are one panel inside that frame, split by a hairline.
-        let shell = ui::shell(cx, gpui::px(settings::get(cx).shell_border_width as f32))
+        // The chrome panels (the sidebar, the secondary column) sit on the window plane beside
+        // the rail, with no surface of their own: the rail, the sidebar and the title strip read
+        // as one page. Only the centre is a panel, and its border is what divides the two.
+        let centre_card = ui::shell(cx, gpui::px(settings::get(cx).shell_border_width as f32)).child(self.render_centre(window, cx));
+        let shell = div()
+            .relative()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
             .when(sidebar_column, |this| this.child(self.render_sidebar_column(window, cx)))
             .when(!narrow && !pane_fullscreen, |this| this.children(self.render_secondary_column(cx)))
-            .relative()
-            .child(self.render_centre(window, cx))
+            .child(centre_card)
+            .when(!pane_fullscreen && (sidebar_column || (narrow && self.sidebar_overlay_open && self.secondary.is_none())), |shell| {
+                let line = cx.theme().colors.divider;
+                let clear = gpui::Hsla { a: 0., ..line };
+                let fade = |angle| div().w_full().h(gpui::relative(0.16)).bg(gpui::linear_gradient(
+                    angle, gpui::linear_color_stop(clear, 0.), gpui::linear_color_stop(line, 1.),
+                ));
+                shell.child(
+                    div()
+                        .absolute()
+                        .left(metrics::workbench_gap() * -0.5)
+                        .top_0()
+                        .bottom_0()
+                        .w(gpui::px(1.))
+                        .flex()
+                        .flex_col()
+                        .opacity(if narrow { 1. } else { self.sidebar_motion.value() })
+                        .child(fade(180.))
+                        .child(div().flex_1().bg(line))
+                        .child(fade(0.)),
+                )
+            })
             .children(self.render_sidebar_overlay(narrow, window, cx))
             .children(self.render_secondary_overlay(narrow, cx));
         let body = div()
@@ -2821,6 +3068,7 @@ impl Render for Workbench {
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::new_session))
+            .on_action(cx.listener(Self::new_session_folder_action))
             .on_action(cx.listener(Self::open_project))
             .on_action(cx.listener(Self::open_remote))
             .on_action(cx.listener(|this, _: &ShowProjectPicker, window, cx| this.show_project_picker(ProjectPickerStep::Picker, window, cx)))
@@ -2891,8 +3139,12 @@ impl Render for Workbench {
             .on_action(cx.listener(|this, _: &ShowOutline, _, cx| {
                 this.update_state(cx, |state| state.open_resource("outline", "", "Outline"))
             }))
-            .on_action(cx.listener(|this, _: &ShowSessionHistory, _, cx| {
-                this.update_state(cx, |state| state.open_resource("history", "", "History"))
+            .on_action(cx.listener(|this, _: &ShowSessionHistory, window, cx| {
+                this.quick_open_at(Some(palette::QuickOpenSection::Agents), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowMemory, _, cx| {
+                let root = this.active_root();
+                this.update_state(cx, |state| state.open_resource(agent_ui::memory::RESOURCE_KIND, &root, "Memory"))
             }))
             .on_action(cx.listener(|this, _: &ShowSkills, _, cx| {
                 let root = this.active_root();
@@ -2905,10 +3157,7 @@ impl Render for Workbench {
             .on_action(cx.listener(|this, _: &agent_ui::review::RejectAgentHunk, _, cx| this.resolve_agent_hunk(false, cx)))
             .on_action(cx.listener(|this, _: &NewAthasAgentSession, _, cx| {
                 let project = this.state.active_project.clone();
-                this.centre_maximized = false;
-                this.update_state(cx, |state| {
-                    state.new_session(project, agent_ui::builtin::AGENT_ID);
-                });
+                this.start_agent_draft(project, agent_ui::builtin::AGENT_ID, cx);
             }))
             .on_action(cx.listener(|this, _: &SendFeedback, window, cx| {
                 let dialog = cx.new(|cx| account::FeedbackDialog::new(env!("CARGO_PKG_VERSION"), window, cx));
@@ -2995,7 +3244,7 @@ impl Render for Workbench {
                 }
             })
             .overflow_hidden()
-            .bg(theme.colors.window)
+            .bg(theme.colors.surface)
             .font_family(typography::ui(cx).family)
             .text_size(typography::ui(cx).base())
             .text_color(theme.colors.foreground)
@@ -3103,7 +3352,10 @@ pub fn demo_state() -> WorkspaceState {
         id: SessionId(id.to_string()),
         title: title.to_string(),
         project: project.cloned(),
+        folder: None,
         workspace_path: None,
+        additional_folders: None,
+        imported_session: None,
         agent: DEFAULT_AGENT.to_string(),
         created_at: now - minutes * 60_000 - 600_000,
         last_activity_at: now - minutes * 60_000,
@@ -3120,6 +3372,13 @@ pub fn demo_state() -> WorkspaceState {
     state.insert_session(Session { pinned: true, ..session("s4", "Release checklist", 1000, Some(&athas), SessionStatus::Idle) });
     state.insert_session(session("s5", "Explain ACP bridge", 2000, None, SessionStatus::Idle));
     state.insert_session(session("s6", "Pricing page copy", 90, Some(&www), SessionStatus::Merged));
+    // A folder of the Sessions list: pinned, with a colour and a glyph of its own, and one
+    // session filed under it.
+    let folder = state.create_session_folder("Release 0.2", Some(athas.clone()));
+    state.set_session_folder_pinned(&folder, true);
+    state.set_session_folder_color(&folder, Some("purple"));
+    state.set_session_folder_icon(&folder, Some("Rocket"));
+    state.file_session(&SessionId("s3".into()), Some(&folder));
     state.activate_project(&athas);
     state
 }
@@ -3259,4 +3518,30 @@ fn repair_session_titles(mut state: WorkspaceState) -> (WorkspaceState, bool) {
         session.title = transcript.map(|transcript| agent_ui::history::transcript_title(&transcript)).unwrap_or_else(|| "Untitled session".into());
     }
     (state, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::export_file_name;
+
+    #[test]
+    fn export_name_keeps_a_readable_title() {
+        assert_eq!(export_file_name("Pull request #852 merge"), "Pull request -852 merge.md");
+        assert_eq!(export_file_name("WASM decision"), "WASM decision.md");
+    }
+
+    #[test]
+    fn export_name_falls_back_when_the_title_has_nothing_to_keep() {
+        assert_eq!(export_file_name(""), "conversation.md");
+        assert_eq!(export_file_name("///"), "conversation.md");
+    }
+
+    #[test]
+    fn export_name_does_not_leave_a_path_separator_in() {
+        assert!(!export_file_name("a/b/c").contains('/'));
+        // A title that is only path travel leaves nothing to keep, so it falls back rather than
+        // offering `...md` in the save panel.
+        assert_eq!(export_file_name(".."), "conversation.md");
+        assert_eq!(export_file_name("../../etc/passwd"), "etc-passwd.md");
+    }
 }

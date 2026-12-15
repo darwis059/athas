@@ -156,9 +156,29 @@ pub struct AgentContribution {
     #[serde(default)]
     pub env_vars: BTreeMap<String, String>,
     pub icon: Option<String>,
-    /// How the agent's runtime installs it (npm package, binary download); read by the agent
-    /// host, not by this crate.
     pub install: Option<serde_json::Value>,
+}
+
+/// Splits `@scope/name@1.2.3` into name and version.
+pub fn split_npm_spec(spec: &str) -> (&str, Option<&str>) {
+    let from = usize::from(spec.starts_with('@'));
+    match spec[from..].find('@') {
+        Some(index) => (&spec[..index + from], Some(&spec[index + from + 1..])),
+        None => (spec, None),
+    }
+}
+
+impl AgentContribution {
+    pub fn install_version(&self) -> Option<&str> {
+        let install = self.install.as_ref()?;
+        if install["runtime"] == "node"
+            && let Some(package) = install["package"].as_str()
+            && let Some(version) = split_npm_spec(package).1
+        {
+            return Some(version);
+        }
+        install["version"].as_str()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -190,10 +210,22 @@ pub struct SkillContribution {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
     /// The skill's Markdown inside the package.
     pub path: String,
     #[serde(default)]
     pub tags: Vec<String>,
+}
+
+impl SkillContribution {
+    pub fn registry_url(&self, base: &str, folder: &str) -> Option<String> {
+        let path = format!("{folder}/{}", self.path.strip_prefix("./").unwrap_or(&self.path));
+        if path.split('/').any(|part| matches!(part, "" | "." | "..") || !part.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))) {
+            return None;
+        }
+        Some(format!("{}/{path}", base.trim_end_matches('/')))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -407,6 +439,9 @@ impl ExtensionManifest {
             }
         }
         for skill in self.skills() {
+            if skill.content.as_ref().is_some_and(|text| text.trim().is_empty() || text.len() > 256 * 1024) {
+                bail!("{}: empty or oversized skill {}", self.id, skill.id);
+            }
             if !is_relative_path(&skill.path) {
                 bail!("{}: skill path `{}` leaves the package", self.id, skill.path);
             }

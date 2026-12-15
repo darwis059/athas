@@ -24,11 +24,8 @@ pub enum ButtonVariant {
     Outline,
     /// Borderless: toolbars, icon buttons, quiet actions.
     Ghost,
-    /// A view switch in a header: no fill, the active one reads by tone.
-    Tab,
     /// A trigger in the window chrome — the activity rail, the title strip — where there is no
-    /// surface behind it. Shaped and filled like the rows it sits beside, so a chrome control and
-    /// a sidebar row read as one family instead of a pill over a list.
+    /// surface behind it.
     Chrome,
 }
 
@@ -96,7 +93,6 @@ pub struct Button {
     quiet_hover: bool,
     tooltip_wait: Option<std::time::Duration>,
     shrink: bool,
-    pill: bool,
     tooltip: Option<SharedString>,
     tooltip_side: crate::TooltipSide,
     shortcut: Option<SharedString>,
@@ -148,7 +144,6 @@ impl Button {
             quiet_hover: false,
             tooltip_wait: None,
             shrink: false,
-            pill: false,
             tooltip: None,
             tooltip_side: crate::TooltipSide::Top,
             shortcut: None,
@@ -276,15 +271,6 @@ impl Button {
     }
 
     /// Lets the button narrow with its row, truncating its label.
-    /// Round the button to its own half-height, for a control set inside a capsule-shaped
-    /// surface: the composer's field rounds at `radius_2xl` over `space` of padding, and a
-    /// 24px control inside it is concentric with that corner only when it is a circle. Do not
-    /// reach for this on a control that stands on a flat surface -- there it is `radius_md`.
-    pub fn pill(mut self) -> Self {
-        self.pill = true;
-        self
-    }
-
     pub fn shrinkable(mut self) -> Self {
         self.shrink = true;
         self
@@ -324,46 +310,26 @@ impl Button {
     }
 }
 
-struct SizeSpec {
-    height: f32,
-    padding: f32,
-    gap: f32,
-    text: gpui::Pixels,
-    icon: IconSize,
+/// What one rung of the control ladder is made of: the height, what it holds and how it rounds.
+/// `Tabs` reads it too (`ButtonSize::spec`), which is what makes a chip a button-shaped chip.
+pub(crate) struct SizeSpec {
+    pub(crate) height: gpui::Pixels,
+    pub(crate) padding: gpui::Pixels,
+    pub(crate) gap: gpui::Pixels,
+    pub(crate) text: gpui::Pixels,
+    pub(crate) icon: IconSize,
+    pub(crate) radius: gpui::Pixels,
 }
 
 impl ButtonSize {
-    fn spec(self) -> SizeSpec {
-        match self {
-            ButtonSize::XSmall => SizeSpec {
-                height: 20.,
-                padding: 6.,
-                gap: 4.,
-                text: typography::text_caption(),
-                icon: IconSize::XSmall,
-            },
-            ButtonSize::Small => SizeSpec {
-                height: 24.,
-                padding: 8.,
-                gap: 4.,
-                text: typography::text_chrome(),
-                icon: IconSize::XSmall,
-            },
-            ButtonSize::Medium => SizeSpec {
-                height: 28.,
-                padding: 10.,
-                gap: 6.,
-                text: typography::text_sm(),
-                icon: IconSize::Small,
-            },
-            ButtonSize::Large => SizeSpec {
-                height: 32.,
-                padding: 12.,
-                gap: 8.,
-                text: typography::text_base(),
-                icon: IconSize::Medium,
-            },
-        }
+    pub(crate) fn spec(self) -> SizeSpec {
+        let (height, padding, gap, text, icon) = match self {
+            ButtonSize::XSmall => (metrics::control_xs(), 6., 4., typography::text_caption(), IconSize::XSmall),
+            ButtonSize::Small => (metrics::control_sm(), 8., 4., typography::text_chrome(), IconSize::XSmall),
+            ButtonSize::Medium => (metrics::control_md(), 10., 6., typography::text_sm(), IconSize::Small),
+            ButtonSize::Large => (metrics::control_lg(), 12., 8., typography::text_base(), IconSize::Medium),
+        };
+        SizeSpec { height, padding: px(padding), gap: px(gap), text, icon, radius: height / 2. }
     }
 }
 
@@ -383,8 +349,8 @@ impl RenderOnce for Button {
         let mut spec = self.size.spec();
         if chrome {
             // Chrome is measured like the row too: its inline padding and gap.
-            spec.padding = f32::from(metrics::chrome_padding_inline());
-            spec.gap = f32::from(metrics::chrome_padding_inline());
+            spec.padding = metrics::chrome_padding_inline();
+            spec.gap = metrics::chrome_padding_inline();
         }
         let transparent = gpui::transparent_black();
 
@@ -405,7 +371,6 @@ impl RenderOnce for Button {
             // The window tab's look, Athas's trigger style: a soft track on hover, a raised knob
             // while active (the sidebar toggle, the project switcher, the rail).
             ButtonVariant::Ghost => (transparent, colors.subtle_foreground, colors.segment_track, colors.foreground),
-            ButtonVariant::Tab => (transparent, colors.subtle_foreground, transparent, colors.foreground),
             ButtonVariant::Chrome => (transparent, colors.subtle_foreground, colors.accent, colors.foreground),
         };
         let mut shadow = (self.variant == ButtonVariant::Outline).then(|| shadows.raised.clone());
@@ -421,7 +386,6 @@ impl RenderOnce for Button {
                     shadow = Some(shadows.raised_inset.clone());
                     hover_bg = bg;
                 }
-                ButtonVariant::Tab => fg = colors.foreground,
                 // The selected row's fill, with no knob or shadow: see `ButtonVariant::Chrome`.
                 ButtonVariant::Chrome => {
                     fg = colors.foreground;
@@ -482,26 +446,19 @@ impl RenderOnce for Button {
             .when(self.shrink, |this| this.flex_shrink(1.).max_w_full().overflow_hidden())
             .items_center()
             .justify_center()
-            .h(px(spec.height))
+            .h(spec.height)
             .min_w_0()
-            .gap(px(spec.gap))
+            .gap(spec.gap)
             .text_size(spec.text)
             .line_height(gpui::relative(typography::LEADING_ROW))
             .whitespace_nowrap()
             .bg(bg)
             .text_color(fg)
             .when(self.medium_weight, |this| this.font_weight(typography::MEDIUM))
-            // Every button takes the control corner, whatever its variant or size. The shape used
-            // to key off the fill -- quiet buttons took the row's corner, filled ones were pills --
-            // which put a capsule over a list wherever a filled button led one, the very thing the
-            // rule was written to avoid. A button is a control; `radius_md` is what a control is.
-            // `pill` is the one exception, and it is asked for by name, never inferred from the
-            // fill: a control set *inside* a capsule field rounds with the capsule it sits in.
-            .when(!self.pill, |this| this.rounded(metrics::radius_md()))
-            .when(self.pill, |this| this.rounded_full())
+            .rounded(spec.radius)
             .when_some(shadow, |this, shadow| this.shadow(shadow))
-            .when(self.icon_only, |this| this.w(px(spec.height)))
-            .when(!self.icon_only, |this| this.px(px(spec.padding)))
+            .when(self.icon_only, |this| this.w(spec.height))
+            .when(!self.icon_only, |this| this.px(spec.padding))
             .when(self.full_width, |this| this.w_full())
             .when(self.align_start, |this| this.justify_start());
 
@@ -527,13 +484,13 @@ impl RenderOnce for Button {
         if let Some(label) = self.label.filter(|label| !label.is_empty()) {
             button = button.child(div().min_w_0().truncate().child(label));
         }
+        if self.align_between {
+            button = button.child(div().flex_1());
+        }
         if let Some(text) = self.secondary_label.filter(|text| !text.is_empty()) {
             button = button.child(div().flex_none().font_weight(gpui::FontWeight::NORMAL).text_color(muted).child(text));
         }
         if let Some(name) = self.trailing_icon {
-            if self.align_between {
-                button = button.child(div().flex_1());
-            }
             button = button.child(icon(name, false));
         }
 

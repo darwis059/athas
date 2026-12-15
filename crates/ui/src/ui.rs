@@ -16,6 +16,7 @@ mod dropdown;
 mod empty_state;
 mod field;
 mod icon;
+pub mod image_kinds;
 pub mod inspect;
 mod item;
 mod kbd;
@@ -53,10 +54,10 @@ pub use avatar::{Avatar, Person};
 pub use badge::{Badge, Marker, MarkerVariant, StatusDot, Tone};
 pub use breadcrumb::{Breadcrumb, PathBreadcrumb};
 pub use button::{Button, ButtonSize, ButtonTone, ButtonVariant, Plane};
-pub use card::{Alert, AlertVariant, Card, CardHeader, CardLayout, CardPlane, CardVariant, ErrorText, card_content, card_footer, quiet_note};
+pub use card::{Alert, AlertVariant, Card, CardHeader, CardLayout, CardPlane, CardVariant, ErrorText, card_content, card_footer, quiet_note, settings_section};
 pub use checkbox::{Checkbox, CheckboxSize};
 pub use controls::{
-    ButtonGroup, ButtonGroupSeparator, ButtonGroupVariant, ChoiceCard, ChoiceCardSize, ChoiceCards, Menubar, Tabs, TabsTrigger, TabsVariant, Toggle, ToggleSize,
+    ButtonGroup, ButtonGroupSeparator, ButtonGroupVariant, ChoiceCard, ChoiceCardSize, ChoiceCards, Menubar, Tabs, TabsSize, TabsTrigger, Toggle, ToggleSize,
     ToggleTone, ToggleVariant,
 };
 pub use disclosure::{Accordion, AccordionItem, AccordionTrigger, Collapsible, DISCLOSURE_MOTION, disclosure, disclosure_body, disclosure_chevron, disclosure_frame};
@@ -105,21 +106,6 @@ pub fn init(cx: &mut gpui::App) {
 struct KeyBinders(Vec<(&'static str, fn(&mut gpui::App))>);
 
 impl gpui::Global for KeyBinders {}
-
-#[derive(Clone, Copy, Default)]
-pub struct SidebarFadePlane(pub gpui::Hsla);
-
-impl gpui::Global for SidebarFadePlane {}
-
-pub fn set_sidebar_fade_plane(cx: &mut gpui::App, color: gpui::Hsla) {
-    cx.default_global::<SidebarFadePlane>().0 = color;
-}
-
-pub fn sidebar_fade_plane(cx: &gpui::App) -> gpui::Hsla {
-    cx.try_global::<SidebarFadePlane>()
-        .map(|plane| plane.0)
-        .unwrap_or_else(|| theme::ActiveTheme::theme(cx).colors.background)
-}
 
 /// Binds a crate's keys the first time it asks, and again whenever the keymap reloads.
 pub fn bind_keys_once(cx: &mut gpui::App, owner: &'static str, bind: fn(&mut gpui::App)) {

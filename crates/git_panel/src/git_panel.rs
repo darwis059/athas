@@ -28,7 +28,7 @@ use gpui::{
     Anchor, AnyElement, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
     PathPromptOptions, Pixels, Point, SharedString, Subscription, Task, Window,
 };
-use ui::{InputAppearance, MenuEntry, MenuItem, OpenMenu, TextArea, TextAreaEvent, TextAreaVariant, TextInput, TextInputEvent};
+use ui::{InputAppearance, MenuEntry, MenuItem, MenuSize, OpenMenu, TextArea, TextAreaEvent, TextAreaVariant, TextInput, TextInputEvent};
 
 use model::{ChangeFile, CommitScope, Groups, can_discard, change_files, group, has_conflict_markers, plural, visible_changes};
 use git_diff::{DiffTarget, Scope};
@@ -207,6 +207,25 @@ impl GitSection {
     }
 }
 
+/// What the panel's body shows: the working tree, or the commits behind it. History was a row
+/// under the file list that opened a column beside the sidebar; it is a tab of the panel now, so
+/// the two lists of a repository are two tabs in one place rather than one list and a doorway.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PanelTab {
+    #[default]
+    Changes,
+    History,
+}
+
+impl PanelTab {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            PanelTab::Changes => "changes",
+            PanelTab::History => "history",
+        }
+    }
+}
+
 /// What the two-field form at the top of the Worktrees, Remotes and Tags tabs creates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DraftKind {
@@ -234,7 +253,6 @@ enum Section {
     Staged,
     Changes,
     Untracked,
-    History,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -373,17 +391,27 @@ pub struct GitPanel {
     /// a row of its own under a heading that is always open now, and a filter you are not using
     /// should not cost a row.
     filter_open: bool,
-    /// The same, for the History panel's search field in the secondary column.
+    /// The same, for the History tab's search field.
     history_filter_open: bool,
+    /// Which of the panel's two lists is in front.
+    pub(crate) tab: PanelTab,
+    /// Where the History tab has scrolled.
+    pub(crate) history_scroll: gpui::ScrollHandle,
     /// Folder captions closed in the folder view of Changes and Staged (`staged:dir`, `changes:dir`).
     pub(crate) collapsed_folders: HashSet<String>,
+    /// The Changes list, flattened into the rows the virtualised list draws, and what it was
+    /// built from: the rows are rebuilt when that changes, not every frame. A working tree with
+    /// thousands of changes built every one of its rows on every frame before this.
+    pub(crate) rows: Vec<crate::view::ChangeRow>,
+    rows_key: Option<(u64, String)>,
+    rows_epoch: u64,
     /// Groups folded by their caption. A group on its own has no caption, so it always shows.
     collapsed_sections: HashSet<Section>,
     /// Whether the open commit's tab has been in front since it was opened, so leaving it collapses
     /// the commit (`activeCommitDiff`).
     commit_shown: bool,
     /// Where the Changes list has scrolled, for its sticky section headers.
-    pub(crate) changes_scroll: gpui::ScrollHandle,
+    pub(crate) changes_scroll: gpui::UniformListScrollHandle,
     busy_keys: HashSet<String>,
     /// Rows staged or unstaged whose new place is not on screen yet. They stay in `busy_keys`
     /// until a status read begun after the operation lands; freed when git returned, they lit up
@@ -397,6 +425,8 @@ pub struct GitPanel {
     draft: Option<DraftKind>,
     notice_epoch: usize,
     open_menu: Option<OpenMenu>,
+    /// Where the last menu opened, so a confirm asked from one of its items takes its place.
+    menu_origin: Option<(Point<Pixels>, Anchor)>,
     /// The commit composer's width at its last paint: the diff numbers hide under 230px, as the
     /// original's `@max-[230px]/composer:hidden`.
     pub(crate) composer_width: std::rc::Rc<std::cell::Cell<f32>>,
@@ -559,9 +589,12 @@ impl GitPanel {
             filter_open: false,
             history_filter_open: false,
             collapsed_folders: HashSet::new(),
+            rows: Vec::new(),
+            rows_key: None,
+            rows_epoch: 0,
             collapsed_sections: HashSet::new(),
             commit_shown: false,
-            changes_scroll: gpui::ScrollHandle::new(),
+            changes_scroll: gpui::UniformListScrollHandle::new(),
             busy_keys: HashSet::new(),
             settling_keys: Vec::new(),
             remote_action: None,
@@ -572,6 +605,7 @@ impl GitPanel {
             draft: None,
             notice_epoch: 0,
             open_menu: None,
+            menu_origin: None,
             composer_width: std::rc::Rc::new(std::cell::Cell::new(0.)),
             settings,
             pending: Vec::new(),
@@ -594,6 +628,8 @@ impl GitPanel {
             last_full_reload: None,
             last_activation_reload: None,
             multi_scroll: gpui::ScrollHandle::new(),
+            tab: PanelTab::default(),
+            history_scroll: gpui::ScrollHandle::new(),
         };
         panel.restart_auto_fetch(cx);
         if !embedded {
@@ -616,6 +652,7 @@ impl GitPanel {
         if old.show_untracked != self.settings.show_untracked {
             self.regroup();
         }
+        self.invalidate_rows();
         if old.auto_fetch_minutes != self.settings.auto_fetch_minutes {
             self.restart_auto_fetch(cx);
         }
@@ -625,6 +662,22 @@ impl GitPanel {
     fn regroup(&mut self) {
         if let Some(tree) = &self.tree {
             self.groups = group(visible_changes(change_files(&tree.files, &tree.stats), self.settings.show_untracked));
+        }
+        self.invalidate_rows();
+    }
+
+    /// The Changes list has to be flattened again: the files, the folds or a setting behind them
+    /// changed.
+    pub(crate) fn invalidate_rows(&mut self) {
+        self.rows_epoch += 1;
+    }
+
+    /// The flattened rows, rebuilt only when what they are made of changed.
+    pub(crate) fn changes_rows(&mut self, cx: &mut Context<Self>) {
+        let key = (self.rows_epoch, self.filter_input.read(cx).text().to_string());
+        if self.rows_key.as_ref() != Some(&key) {
+            self.rows = self.change_rows(&key.1);
+            self.rows_key = Some(key);
         }
     }
 
@@ -684,8 +737,7 @@ impl GitPanel {
             GitCommand::Pull => self.run_remote(RemoteOp::Pull, cx),
             GitCommand::Fetch => self.run_remote(RemoteOp::Fetch, cx),
             GitCommand::DiscardAll if self.settings.confirm_discard => {
-                let position = window.mouse_position();
-                self.confirm_discard_all(position, window, cx);
+                self.confirm_discard_all((window.mouse_position(), Anchor::TopRight), window, cx);
             }
             GitCommand::DiscardAll => self.discard_all(cx),
         }
@@ -718,7 +770,7 @@ impl GitPanel {
     pub fn render_header_actions(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use gpui::{IntoElement as _, ParentElement as _, Styled as _};
         let more = self.render_more_button(cx);
-        gpui::div().flex().items_center().gap(ui::scale::px(2.)).child(self.render_header_buttons(cx)).child(more).into_any_element()
+        gpui::div().flex().items_center().gap(ui::scale::px(2.)).child(more).into_any_element()
     }
 
     fn on_filter_event(&mut self, input: Entity<TextInput>, event: &TextInputEvent, cx: &mut Context<Self>) {
@@ -892,6 +944,7 @@ impl GitPanel {
                 let groups = group(visible_changes(change_files(&tree.files, &tree.stats), self.settings.show_untracked));
                 if groups != self.groups {
                     self.groups = groups;
+                    self.invalidate_rows();
                 }
                 self.tree = Some(tree);
                 match refs {
@@ -1716,12 +1769,6 @@ impl GitPanel {
         Some(ui::DraggedResource::new(git_diff::DIFF_KIND, git_diff::diff_id(repo.as_deref(), &target), target.title(), file.name.clone(), ui::IconName::GitDiff))
     }
 
-    pub(crate) fn commit_drag(&self, commit: &Commit) -> ui::DraggedResource {
-        let title = format!("{} {}", model::short_hash(&commit.hash), commit.summary);
-        let repo = self.repo_root();
-        ui::DraggedResource::new(git_diff::COMMIT_KIND, git_diff::commit_id(repo.as_deref(), &commit.hash), title.clone(), title, ui::IconName::GitCommit)
-    }
-
     fn open_blame(&mut self, file: &ChangeFile, cx: &mut Context<Self>) {
         git_diff::open_blame(cx, self.repo_root().as_deref(), &file.path);
     }
@@ -1871,8 +1918,8 @@ impl GitPanel {
                 .map(|branch| {
                     let name = branch.clone();
                     self.item(branch, cx, move |this, window, cx| {
-                        let position = window.mouse_position();
-                        this.confirm_delete_branch(name.clone(), position, window, cx)
+                        let at = this.menu_origin(window);
+                        this.confirm_delete_branch(name.clone(), at, window, cx)
                     })
                     .icon(ui::IconName::Trash)
                     .into()
@@ -1935,8 +1982,8 @@ impl GitPanel {
             entries.push(MenuEntry::Separator);
             entries.push(
                 self.item("Remove Worktree…", cx, move |this, window, cx| {
-                    let position = window.mouse_position();
-                    this.confirm_remove_worktree(path.clone(), position, window, cx)
+                    let at = this.menu_origin(window);
+                    this.confirm_remove_worktree(path.clone(), at, window, cx)
                 })
                 .icon(ui::IconName::Trash)
                 .destructive()
@@ -1981,6 +2028,7 @@ impl GitPanel {
             hidden.push(item.to_string());
         }
         self.settings.hidden_items = hidden.clone();
+        self.invalidate_rows();
         if cx.has_global::<settings::SettingsStore>() {
             settings::update(cx, |settings| settings.hidden_git_sidebar_items = hidden);
         }
@@ -2171,8 +2219,9 @@ impl GitPanel {
 
     /// Scrolls the Changes list down by `distance` (headless snapshots of the sticky headers).
     pub fn scroll_changes_by(&mut self, distance: Pixels, cx: &mut Context<Self>) {
-        let offset = self.changes_scroll.offset();
-        self.changes_scroll.set_offset(gpui::point(offset.x, offset.y - distance));
+        let handle = self.changes_scroll.0.borrow().base_handle.clone();
+        let offset = handle.offset();
+        handle.set_offset(gpui::point(offset.x, offset.y - distance));
         cx.notify();
     }
 
@@ -2196,6 +2245,7 @@ impl GitPanel {
         if !self.collapsed_folders.remove(&key) {
             self.collapsed_folders.insert(key);
         }
+        self.invalidate_rows();
         cx.notify();
     }
 
@@ -2203,14 +2253,8 @@ impl GitPanel {
         if !self.collapsed_sections.remove(&section) {
             self.collapsed_sections.insert(section);
         }
+        self.invalidate_rows();
         cx.notify();
-    }
-
-    /// A footer row: opens its list in the secondary column, or closes the column when it is the
-    /// one already open.
-    pub(crate) fn toggle_git_section(&mut self, section: GitSection, cx: &mut Context<Self>) {
-        let next = (self.open_section != Some(section)).then_some(section);
-        self.open_section(next, cx);
     }
 
     /// Follows the secondary column: the workbench calls this when the column closes or shows
@@ -2224,7 +2268,17 @@ impl GitPanel {
         cx.notify();
     }
 
-    /// Whether the History panel's search field is showing.
+    /// Shows one of the panel's two lists. Switching away from History closes its search, so
+    /// coming back is the list again rather than a field with the last query still in it.
+    pub(crate) fn show_tab(&mut self, tab: PanelTab, cx: &mut Context<Self>) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        cx.notify();
+    }
+
+    /// Whether the History tab's search field is showing.
     pub(crate) fn history_filter_is_open(&self, cx: &gpui::App) -> bool {
         self.history_filter_open || !self.history_filter_input.read(cx).text().trim().is_empty()
     }
@@ -2282,6 +2336,20 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_sized_menu(key, entries, MenuSize::Auto, position, anchor, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_sized_menu(
+        &mut self,
+        key: &str,
+        entries: Vec<MenuEntry>,
+        size: MenuSize,
+        position: Point<Pixels>,
+        anchor: Anchor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.menu_is_open(key) {
             if let Some(menu) = self.open_menu.take() {
                 menu.close(window, cx);
@@ -2289,7 +2357,8 @@ impl GitPanel {
             cx.notify();
             return;
         }
-        self.open_menu = Some(OpenMenu::new(key.to_string(), entries, position, anchor, window, cx, |this: &mut Self, _| {
+        self.menu_origin = Some((position, anchor));
+        self.open_menu = Some(OpenMenu::sized(key.to_string(), entries, size, position, anchor, window, cx, |this: &mut Self, _| {
             this.open_menu = None
         }));
         cx.notify();
@@ -2300,6 +2369,10 @@ impl GitPanel {
         if self.menu_is_open(key) && let Some(menu) = self.open_menu.take() {
             self.open_menu = Some(menu.searchable(placeholder.to_string(), empty.to_string(), cx));
         }
+    }
+
+    fn menu_origin(&self, window: &Window) -> (Point<Pixels>, Anchor) {
+        self.menu_origin.unwrap_or((window.mouse_position(), Anchor::TopRight))
     }
 
     fn menu_is_open(&self, key: &str) -> bool {
@@ -2320,84 +2393,92 @@ impl GitPanel {
     }
 
     /// Asks before something that cannot be undone, as a menu with the question and one action.
+    #[allow(clippy::too_many_arguments)]
     fn confirm(
         &mut self,
         key: &str,
         question: impl Into<SharedString>,
+        detail: Option<SharedString>,
         label: &str,
-        position: Point<Pixels>,
+        (position, anchor): (Point<Pixels>, Anchor),
         window: &mut Window,
         cx: &mut Context<Self>,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) {
-        let entries = vec![
-            MenuEntry::Label(question.into()),
+        let mut entries = vec![MenuEntry::Label(question.into())];
+        entries.extend(detail.map(MenuEntry::Text));
+        entries.push(
             self.item(label.to_string(), cx, move |this, _, cx| action(this, cx))
                 .icon(ui::IconName::Trash)
                 .destructive()
                 .into(),
-        ];
-        self.show_menu(key, entries, position, Anchor::TopRight, window, cx);
+        );
+        self.show_sized_menu(key, entries, MenuSize::Default, position, anchor, window, cx);
     }
 
-    fn confirm_discard(&mut self, files: Vec<ChangeFile>, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_discard(&mut self, files: Vec<ChangeFile>, at: (Point<Pixels>, Anchor), window: &mut Window, cx: &mut Context<Self>) {
         let files: Vec<ChangeFile> = files.into_iter().filter(can_discard).collect();
         let label = match files.as_slice() {
             [] => return,
             [file] => file.name.clone(),
             files => plural(files.len(), "file"),
         };
-        let question = if self.discard_snapshot(cx).is_some() {
-            format!("Discard changes in {label}? The current version is saved to Local History first. To get it back, run File: Show Local History on the file and restore the “discard” entry.")
+        let detail = if self.discard_snapshot(cx).is_some() {
+            "A copy goes to Local History first."
         } else {
-            format!("Discard changes in {label}? This can't be undone.")
+            "This can't be undone."
         };
-        self.confirm("discard", question, "Discard", position, window, cx, move |this, cx| this.discard(files.clone(), true, cx));
+        self.confirm("discard", format!("Discard changes in {label}?"), Some(detail.into()), "Discard", at, window, cx, move |this, cx| {
+            this.discard(files.clone(), true, cx)
+        });
     }
 
-    fn confirm_discard_all(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_discard_all(&mut self, at: (Point<Pixels>, Anchor), window: &mut Window, cx: &mut Context<Self>) {
         self.confirm(
             "discard-all",
-            // `reset --hard`: staged changes go too.
-            "Discard all changes, staged and unstaged? Local History keeps a copy of each file.",
+            "Discard all changes?",
+            Some("Staged changes go too. Local History keeps a copy of each file.".into()),
             "Discard",
-            position,
+            at,
             window,
             cx,
             |this, cx| this.discard_all(cx),
         );
     }
 
-    fn confirm_delete_branch(&mut self, branch: String, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_delete_branch(&mut self, branch: String, at: (Point<Pixels>, Anchor), window: &mut Window, cx: &mut Context<Self>) {
         self.confirm(
             "delete-branch",
             format!("Delete branch \"{branch}\"?"),
+            None,
             "Delete",
-            position,
+            at,
             window,
             cx,
             move |this, cx| this.delete_branch(branch.clone(), cx),
         );
     }
 
-    fn confirm_remove_worktree(&mut self, path: String, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_remove_worktree(&mut self, path: String, at: (Point<Pixels>, Anchor), window: &mut Window, cx: &mut Context<Self>) {
         self.confirm(
             "remove-worktree",
-            format!("Remove the worktree at {path}? Its folder is deleted."),
+            "Remove this worktree?",
+            Some(format!("Its folder is deleted: {path}").into()),
             "Remove",
-            position,
+            at,
             window,
             cx,
             move |this, cx| this.remove_worktree(path.clone(), cx),
         );
     }
 
-    fn confirm_remove_remote(&mut self, name: String, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_remove_remote(&mut self, name: String, at: (Point<Pixels>, Anchor), window: &mut Window, cx: &mut Context<Self>) {
         self.confirm(
             "remove-remote",
             format!("Remove remote \"{name}\"?"),
+            None,
             "Remove",
-            position,
+            at,
             window,
             cx,
             move |this, cx| this.remove_remote(name.clone(), cx),
@@ -2440,8 +2521,8 @@ impl GitPanel {
             entries.push(MenuEntry::Separator);
             entries.push(
                 self.item("Discard Changes", cx, move |this, window, cx| {
-                    let position = window.mouse_position();
-                    this.confirm_discard(vec![target.clone()], position, window, cx)
+                    let at = this.menu_origin(window);
+                    this.confirm_discard(vec![target.clone()], at, window, cx)
                 })
                     .icon(ui::IconName::Trash)
                     .destructive()
@@ -2574,8 +2655,8 @@ impl GitPanel {
             MenuEntry::Separator,
             self.item("Discard all changes", cx, |this, window, cx| {
                 if this.settings.confirm_discard {
-                    let position = window.mouse_position();
-                    this.confirm_discard_all(position, window, cx)
+                    let at = this.menu_origin(window);
+                    this.confirm_discard_all(at, window, cx)
                 } else {
                     this.discard_all(cx)
                 }
@@ -2689,6 +2770,15 @@ mod tests {
             panic!("timed out");
         };
         wait(cx, &|cx| paths(cx) == ["a.txt"]);
+        // The numbers are a second read, after the file list: the status is answered without
+        // waiting for the diff behind them.
+        let counted = |cx: &mut TestAppContext| {
+            store.read_with(cx, |store, _| match store.status() {
+                Some(Ok(tree)) => tree.stats.len(),
+                _ => 0,
+            })
+        };
+        wait(cx, &|cx| counted(cx) == 1);
         let generation = |cx: &mut TestAppContext| cx.update(|cx| workbench_api::repository_state(cx, &root.join("a.txt")).map(|(_, state)| state.generation));
         let first = generation(cx).expect("the read is published");
         let changed_files = |cx: &mut TestAppContext| cx.update(|cx| workbench_api::repository_state(cx, &root).map(|(_, state)| state.changed_files));
@@ -2705,6 +2795,48 @@ mod tests {
         assert!(changes.get() >= 2);
         assert!(matches!(pending.try_recv(), Ok(Some(Ok(tree))) if tree.files.len() == 2));
         assert_eq!(changed_files(cx), Some(2));
+    }
+
+    #[gpui::test]
+    fn the_changes_list_is_the_rows_it_draws(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = changed_repo();
+        std::fs::write(dir.path().join("b.txt"), "new\n").unwrap();
+        git(dir.path(), &["add", "b.txt"]);
+        std::fs::write(dir.path().join("c.txt"), "untracked\n").unwrap();
+        cx.update(|cx| {
+            theme::init(cx, None, theme::Appearance::Dark, false);
+            ui::init(cx);
+        });
+        let root = dir.path().canonicalize().unwrap();
+        let (panel, cx) = cx.add_window_view(|window, cx| GitPanel::new(root.clone(), window, cx));
+        settle(cx, |cx| panel.read_with(cx, |panel, _| panel.file_count() == 3 && !panel.reloading));
+
+        let names = |cx: &mut gpui::VisualTestContext| {
+            panel.update(cx, |panel, cx| {
+                panel.changes_rows(cx);
+                panel
+                    .rows
+                    .iter()
+                    .map(|row| match row {
+                        crate::view::ChangeRow::Header(section) => format!("[{}]", GitPanel::section_title(*section)),
+                        crate::view::ChangeRow::Folder { dir, .. } => format!("<{dir}>"),
+                        crate::view::ChangeRow::File { file, .. } => file.name.clone(),
+                        crate::view::ChangeRow::More(count) => format!("+{count}"),
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(names(cx), ["[Staged]", "b.txt", "[Changes]", "a.txt", "[Untracked]", "c.txt"]);
+
+        // A folded section keeps its caption and drops its files.
+        panel.update(cx, |panel, cx| panel.toggle_section(Section::Changes, cx));
+        assert_eq!(names(cx), ["[Staged]", "b.txt", "[Changes]", "[Untracked]", "c.txt"]);
+        panel.update(cx, |panel, cx| panel.toggle_section(Section::Changes, cx));
+
+        // The filter narrows the files, and the rows follow it without anything else changing.
+        panel.update(cx, |panel, cx| panel.filter_input.update(cx, |input, cx| input.set_text("c.txt".to_string(), cx)));
+        assert_eq!(names(cx), ["[Staged]", "[Changes]", "[Untracked]", "c.txt"]);
     }
 
     #[gpui::test]

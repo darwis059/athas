@@ -1,25 +1,45 @@
-//! The composer's Add context menu (`components/selectors/context-selector.tsx`), its long submenus searchable: attach files,
-//! project files, folders, the Git diff, Problems, open tabs, GitHub views and past chats; and editor selections sent to
-//! the chat (`services/add-selection-to-agent-chat.ts`).
+//! The composer's attachments and editor selections sent to the chat.
 
 use std::path::PathBuf;
 
-use gpui::{AppContext as _, ClickEvent, Context, Focusable as _, PathPromptOptions, Window};
+use gpui::{AppContext as _, ClickEvent, Context, PathPromptOptions, Window};
 use ui::{IconName, MenuEntry, MenuItem};
 
 use crate::{
     SessionView,
+    session_view::AgentState,
+    skills::Skill,
+    codex::CodexSkill,
     context_refs::{self, ContextRef},
     mentions::Attachment,
 };
 
-/// Past chats listed (`pastChats.slice(0, 50)`).
-const CHAT_ROWS: usize = 50;
 const ADD_CONTEXT_MENU: &str = "add-context";
-const SESSIONS: &str = "Sessions";
 const PULL_REQUESTS: &str = "Pull requests";
 const ISSUES: &str = "Issues";
-const OPEN_TABS: &str = "Open tabs";
+
+enum SkillChoice<'a> {
+    Local(&'a Skill),
+    Codex(&'a CodexSkill),
+}
+
+fn skill_choices<'a>(local: &'a [Skill], codex: &'a [CodexSkill]) -> Vec<SkillChoice<'a>> {
+    let native_files: std::collections::HashSet<_> = codex.iter().map(|skill| std::path::Path::new(&skill.path)).collect();
+    let mut choices = std::collections::BTreeMap::new();
+    for skill in local {
+        if skill.source.file().is_some_and(|file| native_files.contains(file)) {
+            continue;
+        }
+        choices.insert(skill.command(), SkillChoice::Local(skill));
+    }
+    for skill in codex {
+        let choice = choices.entry(crate::skills::command_name(&skill.name)).or_insert(SkillChoice::Codex(skill));
+        if matches!(choice, SkillChoice::Codex(previous) if !previous.enabled && skill.enabled) {
+            *choice = SkillChoice::Codex(skill);
+        }
+    }
+    choices.into_values().collect()
+}
 
 impl SessionView {
     /// Attaches `reference`, read into text off the UI thread; attaching it again removes it.
@@ -134,112 +154,175 @@ impl SessionView {
     }
 
     fn has_context(&self, reference: &ContextRef) -> bool {
-        self.context_attached(reference)
-    }
-
-    /// Whether `reference` is attached, or being read to attach.
-    pub(crate) fn context_attached(&self, reference: &ContextRef) -> bool {
         self.pending_context.contains(reference) || self.attachments.iter().any(|attachment| matches!(attachment, Attachment::Context { reference: other, .. } if other == reference))
     }
 
     pub(crate) fn open_add_context_menu(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.load_saved_sessions(cx);
         self.load_github_lists(cx);
-        let (entries, _) = self.add_context_entries(cx);
+        self.skills = None;
+        self.load_skills(cx);
+        self.load_codex_skills(false, cx);
+        let entries = self.add_context_entries(cx);
         self.show_menu(ADD_CONTEXT_MENU, entries, event, window, cx);
     }
 
-    /// Rebuilds the open Add context menu after a top-level row was toggled, so its check marks
-    /// follow; the menu stays open (`closeOnClick={false}`). A row in a submenu flips its own mark
-    /// instead, so the submenu stays open with its query.
-    fn refresh_add_context_menu(&mut self, submenu: Option<&'static str>, window: &mut Window, cx: &mut Context<Self>) {
-        if submenu.is_some() {
+    pub(crate) fn refresh_open_context_menu(&self, cx: &mut Context<Self>) {
+        let Some(open) = self.open_menu.as_ref().filter(|open| open.key.as_ref() == ADD_CONTEXT_MENU) else { return };
+        let entries = self.add_context_entries(cx);
+        open.menu.update(cx, |menu, cx| menu.refresh_entries(entries, cx));
+    }
+
+    /// Asks Codex for its own skills (`skills/list`), once a session, or again when `force`.
+    /// Codex starts first when it has not (`startCodexComposer`); start and read get 15 s.
+    fn load_codex_skills(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !crate::codex::is_codex(&self.info.agent) || self.loading_codex_skills.is_some() {
             return;
         }
-        let Some(open) = self.open_menu.as_ref().filter(|open| open.key.as_ref() == ADD_CONTEXT_MENU) else { return };
-        let menu = open.menu.clone();
-        let (entries, submenus) = self.add_context_entries(cx);
-        let index = submenu.and_then(|label| submenus.iter().find(|(name, _)| *name == label).map(|(_, index)| *index));
-        menu.update(cx, |menu, cx| {
-            menu.set_entries(entries, cx);
-            if let Some(index) = index {
-                menu.highlight(Some(index), true, window, cx);
-            }
+        self.forget_stale_codex_catalog();
+        if (self.codex_skills.is_some() && !force) || matches!(self.agent, AgentState::NotInstalled { .. }) {
+            return;
+        }
+        let timeout = cx.background_executor().timer(crate::codex::CATALOG_TIMEOUT);
+        self.loading_codex_skills = Some(cx.spawn(async move |this, cx| {
+            use futures::FutureExt as _;
+            let answer = {
+                let read = async {
+                    let (connection, _) = Self::agent_connection(&this, cx).await?;
+                    connection.ext_request(crate::codex::SKILLS_METHOD, serde_json::json!({ "force": force })).await.map_err(|error| error.message)
+                }
+                .fuse();
+                let timeout = timeout.fuse();
+                futures::pin_mut!(read, timeout);
+                futures::select! {
+                    answer = read => answer,
+                    _ = timeout => Err(crate::codex::CATALOG_TIMEOUT_MESSAGE.to_string()),
+                }
+            };
+            this.update(cx, |this, cx| {
+                this.loading_codex_skills = None;
+                this.codex_skills = Some(answer.map(|value| crate::codex::normalize_skills(&value)));
+                this.refresh_open_context_menu(cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Puts `$name` at the composer's cursor, as Codex reads a skill.
+    fn insert_codex_skill(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.composer.update(cx, |composer, cx| {
+            let cursor = composer.cursor();
+            let before = &composer.text()[..cursor];
+            let space = if before.is_empty() || before.ends_with(char::is_whitespace) { "" } else { " " };
+            composer.replace_range(cursor..cursor, &format!("{space}${name} "), cx);
         });
-        window.focus(&menu.focus_handle(cx), cx);
     }
 
-    /// The open Add context menu shows the project's files once they are listed.
-    pub(crate) fn project_files_listed(&mut self, cx: &mut Context<Self>) {
-        let Some(open) = self.open_menu.as_ref().filter(|open| open.key.as_ref() == ADD_CONTEXT_MENU) else { return };
-        let menu = open.menu.clone();
-        let (entries, _) = self.add_context_entries(cx);
-        menu.update(cx, |menu, cx| menu.set_entries(entries, cx));
+    fn skills_item(&self, cx: &Context<Self>) -> MenuItem {
+        let codex = self.codex_skills.as_ref().filter(|_| crate::codex::is_codex(&self.info.agent));
+        let native = codex.and_then(|result| result.as_ref().ok()).map_or(&[][..], |(skills, _)| skills.as_slice());
+        let local = self.skills.as_deref().map_or(&[][..], Vec::as_slice);
+        let choices = skill_choices(local, native);
+        let count = choices.len();
+        let mut rows = Vec::new();
+        for choice in choices {
+            let view = cx.entity();
+            let item = match choice {
+                SkillChoice::Local(skill) => {
+                    let source = skill.source.label();
+                    let skill = skill.clone();
+                    MenuItem::new(skill.title.clone())
+                        .trailing_text(source)
+                        .keywords(format!("{source} {}", skill.description))
+                        .on_select(move |_, cx| view.update(cx, |this, cx| this.attach_skill(&skill, cx)))
+                }
+                SkillChoice::Codex(skill) => {
+                    let source = if skill.scope.is_empty() { "Codex".into() } else { format!("Codex · {}", skill.scope) };
+                    let name = skill.name.clone();
+                    MenuItem::new(name.clone())
+                        .keywords(format!("{source} {}", skill.description))
+                        .trailing_text(source)
+                        .disabled(!skill.enabled)
+                        .on_select(move |_, cx| view.update(cx, |this, cx| this.insert_codex_skill(&name, cx)))
+                }
+            };
+            rows.push(MenuEntry::Item(item));
+        }
+        let error = match codex {
+            Some(Err(error)) => Some(error.clone()),
+            Some(Ok((_, errors))) if !errors.is_empty() => Some(errors.join("\n")),
+            _ => None,
+        };
+        if self.loading_skills.is_some() || self.loading_codex_skills.is_some() {
+            rows.push(MenuItem::new("Loading skills…").disabled(true).into());
+        } else if let Some(error) = error {
+            let view = cx.entity();
+            rows.push(MenuItem::new("Retry loading Codex skills").icon(IconName::ArrowClockwise).tooltip(error)
+                .on_select(move |_, cx| view.update(cx, |this, cx| this.load_codex_skills(true, cx))).into());
+        } else {
+            if rows.is_empty() {
+                rows.push(MenuItem::new("No skills available").disabled(true).into());
+            }
+            if codex.is_some() {
+                let view = cx.entity();
+                rows.push(MenuEntry::Separator);
+                rows.push(MenuItem::new("Refresh skills").icon(IconName::ArrowClockwise).hidden_while_searching()
+                    .on_select(move |_, cx| view.update(cx, |this, cx| {
+                        this.skills = None;
+                        this.load_skills(cx);
+                        this.load_codex_skills(true, cx);
+                    })).into());
+            }
+        }
+        let mut item = MenuItem::new("Skills").icon(IconName::BookOpen).searchable_submenu("Search skills…", "No matching skills").submenu(rows);
+        if count > 0 {
+            item = item.trailing_text(count.to_string());
+        }
+        item
     }
 
-    /// The menu's rows, and where each submenu sits among them.
-    fn add_context_entries(&mut self, cx: &mut Context<Self>) -> (Vec<MenuEntry>, Vec<(&'static str, usize)>) {
-        let mut submenus = Vec::new();
+    fn add_context_entries(&self, cx: &Context<Self>) -> Vec<MenuEntry> {
         let view = cx.entity();
-        let root = self.info.cwd.clone();
-        let mut entries = vec![MenuEntry::Item(MenuItem::new("Attach files…").icon(IconName::Paperclip).on_select({
-            let view = view.clone();
-            move |_, cx| {
-                let paths = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: None });
+        let pick_paths = |directories: bool, prompt: Option<&'static str>, view: gpui::Entity<Self>| {
+            move |_: &mut Window, cx: &mut gpui::App| {
+                let paths = cx.prompt_for_paths(PathPromptOptions {
+                    files: !directories,
+                    directories,
+                    multiple: !directories,
+                    prompt: prompt.map(Into::into),
+                });
                 let view = view.clone();
                 cx.spawn(async move |cx| {
-                    if let Ok(Ok(Some(paths))) = paths.await {
-                        view.update(cx, |view, cx| view.attach_paths(paths, cx));
-                    }
+                    let Ok(Ok(Some(paths))) = paths.await else { return };
+                    view.update(cx, |view, cx| {
+                        if directories {
+                            // A folder goes in as context, not as a file: `attach_paths` keeps
+                            // only files, so a folder picked here would have gone in silently.
+                            for path in paths {
+                                view.toggle_context(ContextRef::Folder(path), cx);
+                            }
+                        } else {
+                            view.attach_paths(paths, cx);
+                        }
+                    });
                 })
                 .detach();
             }
-        }))];
+        };
+        let mut entries = vec![
+            MenuEntry::Item(MenuItem::new("Attach files…").icon(IconName::Paperclip).on_select(pick_paths(false, None, view.clone()))),
+            MenuEntry::Item(MenuItem::new("Add folder…").icon(IconName::FolderPlus).on_select(pick_paths(true, Some("Add"), view.clone()))),
+        ];
 
-        // Sections with nothing in them stay out of the menu.
-        // Errors, warnings and infos; hints are not counted (`diagnosticCounts`).
-        let problems = context_refs::current_problems(root.as_slice(), cx).iter().filter(|problem| problem.severity != "hint").count();
-        if problems > 0 {
-            let mut problems_item = self.reference_item("Problems".into(), IconName::Warning, ContextRef::Problems, None, &view);
-            if let MenuEntry::Item(item) = problems_item {
-                problems_item = MenuEntry::Item(item.trailing_text(problems.to_string()));
+        entries.push(self.skills_item(cx).into());
+        entries.push(MenuEntry::Separator);
+        let mut section = |label: &'static str, icon: IconName, placeholder: &'static str, empty: &'static str, rows: Vec<MenuEntry>| {
+            let mut item = MenuItem::new(label).icon(icon).disabled(rows.is_empty());
+            if !rows.is_empty() {
+                item = item.trailing_text(rows.len().to_string()).searchable_submenu(placeholder, empty).submenu(rows);
             }
-            entries.push(problems_item);
-        }
-
-        let chats: Vec<MenuEntry> = self
-            .saved_sessions
-            .as_ref()
-            .map(|sessions| sessions.iter().filter(|session| session.id != self.info.id).take(CHAT_ROWS).cloned().collect::<Vec<_>>())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|session| {
-                let attachment = Attachment::Session { id: session.id.clone(), title: session.title.clone() };
-                let checked = self.attachments.contains(&attachment);
-                let view = view.clone();
-                let title = if session.title.is_empty() { "Untitled session".to_string() } else { session.title.clone() };
-                MenuEntry::Item(MenuItem::new(title).icon(IconName::History).checked(checked).keep_open().on_select(move |window, cx| {
-                    let attachment = attachment.clone();
-                    view.update(cx, |view, cx| {
-                        match view.attachments.iter().position(|other| *other == attachment) {
-                            Some(index) => view.remove_attachment(index, cx),
-                            None => {
-                                view.add_attachment(attachment);
-                                cx.notify();
-                            }
-                        }
-                        view.refresh_add_context_menu(Some(SESSIONS), window, cx);
-                    });
-                }))
-            })
-            .collect();
-        if !chats.is_empty() {
-            let count = chats.len();
-            submenus.push((SESSIONS, entries.len()));
-            entries.push(MenuEntry::Item(
-                MenuItem::new(SESSIONS).icon(IconName::History).trailing_text(count.to_string()).searchable_submenu("Search sessions...", "No matching sessions").submenu(chats),
-            ));
-        }
+            entries.push(MenuEntry::Item(item));
+        };
 
         let github_item = |kind: &str, number: u64, title: &str| ContextRef::Tab { title: title.to_string(), path: None, kind: Some(kind.to_string()), id: Some(number.to_string()) };
         let pull_rows: Vec<MenuEntry> = self
@@ -249,65 +332,26 @@ impl SessionView {
             .map(|pr| {
                 let number = pr.number.max(0) as u64;
                 let reference = github_item("github-pr", number, &pr.title);
-                match self.reference_item(format!("#{number} {}", pr.title), IconName::GitPullRequest, reference, Some(PULL_REQUESTS), &view) {
+                match self.reference_item(format!("#{number} {}", pr.title), IconName::GitPullRequest, reference, &view) {
                     MenuEntry::Item(item) => MenuEntry::Item(item.keywords(format!("{} {}", pr.author, pr.head))),
                     other => other,
                 }
             })
             .collect();
-        if !pull_rows.is_empty() {
-            let count = pull_rows.len();
-            submenus.push((PULL_REQUESTS, entries.len()));
-            entries.push(MenuEntry::Item(
-                MenuItem::new(PULL_REQUESTS).icon(IconName::GitPullRequest).trailing_text(count.to_string()).searchable_submenu("Search pull requests...", "No matching pull requests").submenu(pull_rows),
-            ));
-        }
+        section(PULL_REQUESTS, IconName::GitPullRequest, "Search pull requests...", "No matching pull requests", pull_rows);
+
         let issue_rows: Vec<MenuEntry> = self
             .github_issues
             .iter()
             .flatten()
             .map(|(number, title, _, _)| {
                 let reference = github_item("github-issue", *number, title);
-                self.reference_item(format!("#{number} {title}"), IconName::CircleDot, reference, Some(ISSUES), &view)
+                self.reference_item(format!("#{number} {title}"), IconName::CircleDot, reference, &view)
             })
             .collect();
-        if !issue_rows.is_empty() {
-            let count = issue_rows.len();
-            submenus.push((ISSUES, entries.len()));
-            entries.push(MenuEntry::Item(
-                MenuItem::new(ISSUES).icon(IconName::CircleDot).trailing_text(count.to_string()).searchable_submenu("Search issues...", "No matching issues").submenu(issue_rows),
-            ));
-        }
+        section(ISSUES, IconName::CircleDot, "Search issues...", "No matching issues", issue_rows);
 
-        let tab_rows: Vec<MenuEntry> = workbench_api::open_tabs(cx)
-            .iter()
-            .map(ContextRef::from_tab)
-            .map(|reference| {
-                let ContextRef::Tab { title, path, kind, .. } = &reference else { unreachable!() };
-                let icon = if path.is_some() { IconName::File } else { IconName::Columns };
-                // A tab of a file takes the icon theme's icon, as the lists of files do.
-                let picture = path
-                    .as_ref()
-                    .and_then(|path| path.file_name())
-                    .and_then(|name| extensions::icon_for(&name.to_string_lossy(), false, false, cx));
-                let keywords = [path.as_ref().map(|path| path.to_string_lossy().into_owned()), kind.clone(), Some(reference.describe(root.as_deref()).1)].into_iter().flatten().collect::<Vec<_>>().join(" ");
-                match self.reference_item(title.clone(), icon, reference.clone(), Some(OPEN_TABS), &view) {
-                    MenuEntry::Item(item) => MenuEntry::Item(match picture {
-                        Some(source) => item.keywords(keywords).icon_image(source),
-                        None => item.keywords(keywords),
-                    }),
-                    other => other,
-                }
-            })
-            .collect();
-        if !tab_rows.is_empty() {
-            let count = tab_rows.len();
-            submenus.push((OPEN_TABS, entries.len()));
-            entries.push(MenuEntry::Item(
-                MenuItem::new(OPEN_TABS).icon(IconName::Files).trailing_text(count.to_string()).searchable_submenu("Search open tabs...", "No matching open tabs").submenu(tab_rows),
-            ));
-        }
-        (entries, submenus)
+        entries
     }
 
     /// The project's open issues and pull requests, read once per session when GitHub is
@@ -334,21 +378,40 @@ impl SessionView {
             this.update(cx, |this, cx| {
                 this.github_issues = Some(issues.unwrap_or_default());
                 this.github_prs = Some(prs.unwrap_or_default());
-                this.project_files_listed(cx);
+                this.refresh_open_context_menu(cx);
             })
             .ok();
         }));
     }
 
-    fn reference_item(&self, label: String, icon: IconName, reference: ContextRef, submenu: Option<&'static str>, view: &gpui::Entity<Self>) -> MenuEntry {
+    fn reference_item(&self, label: String, icon: IconName, reference: ContextRef, view: &gpui::Entity<Self>) -> MenuEntry {
         let checked = self.has_context(&reference);
         let view = view.clone();
-        MenuEntry::Item(MenuItem::new(label).icon(icon).checked(checked).keep_open().on_select(move |window, cx| {
-            let reference = reference.clone();
-            view.update(cx, |view, cx| {
-                view.toggle_context(reference, cx);
-                view.refresh_add_context_menu(submenu, window, cx);
-            });
+        MenuEntry::Item(MenuItem::new(label).icon(icon).checked(checked).keep_open().on_select(move |_, cx| {
+            view.update(cx, |view, cx| view.toggle_context(reference.clone(), cx));
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skills::SkillSource;
+
+    #[test]
+    fn shared_files_use_codex_and_saved_commands_keep_their_priority() {
+        let file = "/skills/shared/SKILL.md";
+        let local = [
+            Skill { id: "a".into(), title: "Local title".into(), description: String::new(), content: "a".into(), source: SkillSource::User(file.into()) },
+            Skill { id: "b".into(), title: "My skill".into(), description: String::new(), content: "b".into(), source: SkillSource::Settings },
+        ];
+        let native = |name: &str, path: &str, enabled| CodexSkill {
+            name: name.into(), path: path.into(), enabled, scope: "user".into(), description: String::new(),
+        };
+        let codex = [native("shared", file, true), native("my-skill", "", true), native("review", "", false), native("review", "", true)];
+        let choices = skill_choices(&local, &codex);
+        assert!(matches!(choices.as_slice(), [SkillChoice::Local(saved), SkillChoice::Codex(review), SkillChoice::Codex(shared)]
+            if saved.id == "b" && review.enabled && shared.path == file));
+        assert_eq!(skill_choices(&local, &[]).len(), 2);
     }
 }

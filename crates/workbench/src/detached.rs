@@ -112,8 +112,6 @@ impl DetachedContent {
         }
     }
 
-    /// Workbench windows sit on the window plane, see-through with glass; the others are one
-    /// opaque document (`plane` of `DetachedWindowShell`).
     /// Whether the view runs to the window's top and the title bar is only an invisible drag
     /// strip over it (Settings, whose sidebar sits under the traffic lights).
     pub fn overlays_title_bar(&self) -> bool {
@@ -298,7 +296,10 @@ impl DetachedWindow {
                 };
                 let folders = session.folders.clone();
                 let view = cx.new(|cx| agent_ui::SessionView::new(info, window, cx));
-                view.update(cx, |view, _| view.set_workspace_folders(folders));
+                view.update(cx, |view, _| {
+                    view.set_terminal_starter(crate::remote_projects::terminal_starter());
+                    view.set_workspace_folders(folders);
+                });
                 // What the session says goes to the workbench that owns it, as it does for a
                 // session in a tab: file links open there, and its title and status (which the
                 // quit guard reads for running agents) stay current.
@@ -315,6 +316,9 @@ impl DetachedWindow {
                             let status = *status;
                             with_session_owner(&session_id, cx, move |workbench, cx| workbench.update_state(cx, |state| state.set_session_status(&id, status)));
                         }
+                        SessionViewEvent::TurnCompleted => {
+                            with_session_owner(&session_id, cx, move |workbench, cx| workbench.update_state(cx, |state| state.set_session_unread(&id, true)));
+                        }
                         SessionViewEvent::Activity => {
                             with_session_owner(&session_id, cx, move |workbench, cx| workbench.update_state(cx, |state| state.touch_session(&id, workspace::now_ms())));
                         }
@@ -322,7 +326,6 @@ impl DetachedWindow {
                             let path = path.to_string_lossy().into_owned();
                             with_session_owner(&session_id, cx, move |workbench, cx| workbench.update_state(cx, |state| state.open_file(&path)));
                         }
-                        SessionViewEvent::OpenBrowser(url) => browser_view::open_browser_tab(url.as_deref(), cx),
                         _ => {}
                     }
                 }));
@@ -337,9 +340,7 @@ impl DetachedWindow {
         };
         window.focus(&focus, cx);
         window.set_window_title(&content.window_title());
-        window.set_background_appearance(Self::background(&content, cx));
-        subscriptions.push(cx.observe_global_in::<settings::SettingsStore>(window, |this, window, cx| {
-            window.set_background_appearance(Self::background(&this.content, cx));
+        subscriptions.push(cx.observe_global_in::<settings::SettingsStore>(window, |_, _, cx| {
             ui::scale::set_zoom(ui::scale::from_setting(settings::get(cx).zoom_level), cx);
             cx.notify();
         }));
@@ -399,10 +400,6 @@ impl DetachedWindow {
     /// Draws the window chrome of another platform, for previews.
     pub fn set_platform(&mut self, platform: Platform) {
         self.platform = platform;
-    }
-
-    fn background(content: &DetachedContent, cx: &App) -> gpui::WindowBackgroundAppearance {
-        if content.on_window_plane() { crate::background_appearance(cx) } else { gpui::WindowBackgroundAppearance::Opaque }
     }
 
     fn render_title_bar(&self, maximized: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -533,7 +530,7 @@ impl Render for DetachedWindow {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(if plane { colors.window } else { colors.background })
+            .bg(if plane { colors.surface } else { colors.background })
             .font_family(typography::ui(cx).family)
             .text_size(typography::ui(cx).base())
             .text_color(colors.foreground)
@@ -752,10 +749,7 @@ impl crate::Workbench {
         let session = self.state.session(id)?;
         let project = session.project.as_ref().and_then(|project| self.state.project(project));
         let cwd = project.map(|project| PathBuf::from(&project.path)).or_else(|| session.workspace_path.as_ref().map(PathBuf::from));
-        let folders = project
-            .filter(|project| !project.is_remote())
-            .map(|project| project.folders.iter().map(PathBuf::from).collect())
-            .unwrap_or_default();
+        let folders = self.state.session_workspace_folders(session).iter().map(PathBuf::from).collect();
         Some(DetachedSession { id: id.0.clone(), title: session.title.clone(), agent: session.agent.clone(), cwd, folders })
     }
 

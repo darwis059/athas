@@ -44,6 +44,7 @@ const SEARCH_REFRESH_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TerminalViewEvent {
+    Output,
     TitleChanged,
     Exited,
     CloseRequested,
@@ -233,6 +234,7 @@ impl TerminalView {
         match event {
             TerminalEvent::Wakeup => {
                 self.terminal.wakeup_pending.store(false, Ordering::Release);
+                cx.emit(TerminalViewEvent::Output);
                 if self.hovered_link.take().is_some() {
                     self.hover_cell = None;
                 }
@@ -503,7 +505,7 @@ impl TerminalView {
     /// `copyLastCommandOutput`, with the toasts Athas shows when there is nothing to copy.
     pub fn copy_last_command_output(&mut self, cx: &mut Context<Self>) {
         let id = Some("terminal-copy-output".into());
-        let (kind, message, description) = match self.terminal.last_command_output() {
+        let (kind, message, description) = match self.terminal.selection_or_last_command_output() {
             None => (
                 notifications::NotificationKind::Info,
                 "No command output to copy",
@@ -512,7 +514,7 @@ impl TerminalView {
             Some(output) if output.is_empty() => (notifications::NotificationKind::Info, "The last command produced no output", None),
             Some(output) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(output));
-                (notifications::NotificationKind::Success, "Copied last command output", None)
+                (notifications::NotificationKind::Success, "Copied to clipboard", None)
             }
         };
         notifications::notify(cx, kind, notifications::NotificationCategory::Athas, message, description, id);

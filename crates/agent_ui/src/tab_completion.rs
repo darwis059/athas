@@ -64,7 +64,7 @@ pub fn describe_status(enabled: bool, status: &CompletionStatus) -> (&'static st
 /// Tab completion's model as menus and settings show it (`useTabCompletionModel`).
 pub fn completion_model(settings: &settings::Settings, cx: &App) -> crate::intelligence::CompletionModel {
     let (has_intelligence, signed_in) = crate::intelligence::account_access(cx);
-    let choices = crate::intelligence::connection_choices(cx);
+    let choices = crate::intelligence::connection_choices();
     crate::intelligence::completion_model(settings, has_intelligence, signed_in, |provider, model| {
         let value = format!("{provider}::{model}");
         choices.iter().find(|(id, _)| *id == value).map(|(_, name)| name.split_once(" · ").map_or(name.clone(), |(_, model)| model.to_string()))
@@ -106,7 +106,7 @@ impl CompletionStatusItem {
             .detach();
         }
         let settings = cx.try_global::<settings::SettingsStore>().map(|_| settings::get(cx).clone()).unwrap_or_default();
-        let enabled = settings.ai_completion;
+        let enabled = settings.ai_completion_on();
         let status = status(cx);
         let (title, detail, _) = describe_status(enabled, &status);
         let model = completion_model(&settings, cx);
@@ -115,7 +115,7 @@ impl CompletionStatusItem {
         if enabled {
             // Keys are read off the main thread when the menu opens; until then every provider shows.
             let connected = self.connected.clone();
-            let choices = crate::intelligence::connection_choices(cx);
+            let choices = crate::intelligence::connection_choices();
             let models = crate::intelligence::completion_entries(&settings, &choices, |provider| connected.as_ref().is_none_or(|connected| crate::intelligence::is_connected(connected, provider)));
             let via = (!model.provider_name.is_empty()).then(|| format!("{} via {}", model.short_name, model.provider_name));
             let value = if model.automatic && model.resolved { format!("Auto · {}", model.short_name) } else { model.short_name };
@@ -146,7 +146,12 @@ impl CompletionStatusItem {
 
 impl Render for CompletionStatusItem {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let enabled = cx.try_global::<settings::SettingsStore>().is_some_and(|_| settings::get(cx).ai_completion);
+        // AI off takes the status item out of the bar rather than dimming it: there is nothing
+        // behind it to open.
+        if cx.try_global::<settings::SettingsStore>().is_some_and(|_| !settings::get(cx).core_features.ai_chat) {
+            return div().into_any_element();
+        }
+        let enabled = cx.try_global::<settings::SettingsStore>().is_some_and(|_| settings::get(cx).ai_completion_on());
         let status = status(cx);
         let (title, _, tone) = describe_status(enabled, &status);
         let icon = match (&status, enabled) {
@@ -169,6 +174,7 @@ impl Render for CompletionStatusItem {
                     .on_click(cx.listener(|this, event: &ClickEvent, window, cx| this.open(event, window, cx))),
             )
             .children(self.open_menu.as_ref().map(|menu| menu.render()))
+            .into_any_element()
     }
 }
 
@@ -184,7 +190,7 @@ fn secrets(cx: &mut App) -> Arc<dyn SecretStore> {
 /// paused, or the file is sensitive.
 pub fn complete(request: CompletionRequest, cx: &mut App) -> Option<Task<Option<String>>> {
     let settings = cx.try_global::<settings::SettingsStore>().map(|_| settings::get(cx).clone()).unwrap_or_default();
-    if !settings.ai_completion || request.before_cursor.trim().is_empty() || !crate::intelligence::completion_allowed(cx) {
+    if !settings.ai_completion_on() || request.before_cursor.trim().is_empty() || !crate::intelligence::completion_allowed(cx) {
         return None;
     }
     // No model to run on (Automatic without Athas access or a default model): Tab stays off

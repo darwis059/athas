@@ -34,7 +34,6 @@ pub mod acp;
 mod add_context;
 pub mod acp_inspector;
 pub mod agent_registry;
-pub mod agent_shortcuts;
 pub mod ai_settings;
 pub mod allowlist;
 pub mod assistant_markdown;
@@ -59,9 +58,11 @@ mod dock_view;
 pub mod elicitation;
 pub mod extension_hooks;
 mod follow_ups;
+pub mod handoff;
+mod image_attachments;
+mod image_preview;
 pub mod history;
 pub mod hosted_usage;
-mod history_view;
 pub mod inline_edit;
 pub mod intelligence;
 pub mod intelligence_sync;
@@ -83,14 +84,23 @@ pub mod pull_request;
 mod quote;
 mod render;
 mod changes_panel;
+mod session_tools;
 pub mod review;
 mod selection;
 pub mod session_commands;
 pub mod shell_command;
 mod session_input;
 mod session_view;
+mod session_connection;
+#[cfg(not(target_family = "wasm"))]
+mod native_cli;
+#[cfg(not(target_family = "wasm"))]
+mod native_questions;
+pub mod memory;
+mod resources;
 pub mod skills;
 pub mod stop_notice;
+mod subagent_panel;
 pub mod summary;
 pub mod tab_completion;
 pub mod team_context;
@@ -111,7 +121,6 @@ use gpui::{AnyView, App, AppContext as _, Focusable as _, Window};
 pub use ai_settings::AiSettingsView;
 pub use dock_view::{SessionDockView, reveal_box as reveal_session_box, side_panel_shown as session_side_panel_shown, toggle_side_panel as toggle_session_side_panel};
 pub use review::ReviewView;
-pub use history_view::{HistoryEvent, HistoryView};
 pub use session_view::{RemoteOutcome, SessionView, remote_prompt, remote_status, remote_stop};
 use workspace::SessionStatus;
 
@@ -135,18 +144,15 @@ pub enum SessionViewEvent {
     AgentChanged(String),
     /// Something happened in the session: a message arrived or was sent.
     Activity,
+    TurnCompleted,
     /// Open a file the agent touched, in the session's tabs.
     OpenFile(PathBuf),
-    /// The session follows its agent: show this file, at a 1-based line, beside the session
-    /// without taking the focus.
-    FollowAgent { path: PathBuf, line: Option<u32> },
+    ChooseProjects(Vec<PathBuf>),
     /// A dev server the session's commands started answers at `url`; `open` for the session's
     /// first, when its browser should open on it.
     DevServer { url: String, open: bool },
     /// The dev server at this address stopped answering.
     DevServerStopped(String),
-    /// Open a page (a dev server the session runs, or a blank one) in a browser tab.
-    OpenBrowser(Option<String>),
     /// Start a session of this one's history up to and including a reply, so the conversation
     /// can go another way from there without losing this one. The transcript is the fork's own
     /// copy, already cut.
@@ -184,6 +190,8 @@ pub fn init(cx: &mut App) {
     ui::bind_keys_once(cx, "agent_ui", review::view::bind_keys);
     ui::bind_keys_once(cx, "agent_ui_message_search", message_search::bind_keys);
     ui::bind_keys_once(cx, "agent_ui_selection", selection::bind_keys);
+    // The skills search field advertises ⌘F; nothing bound it.
+    ui::bind_keys_once(cx, "agent_ui_resources", resources::bind_keys);
     keymap::register(cx, "ai.searchMessages", message_search::SearchMessages);
     dev_servers::track_typing(cx);
     tool_groups::mark_app_started();
@@ -194,13 +202,19 @@ pub fn init(cx: &mut App) {
 
 /// The centre views this crate opens by `(kind, id)`, as `workspace::TabItem::Resource` names
 /// them.
-pub const RESOURCE_KINDS: &[&str] = &[review::RESOURCE_KIND, skills::RESOURCE_KIND, acp_inspector::RESOURCE_KIND, tool_diff::RESOURCE_KIND];
+pub const RESOURCE_KINDS: &[&str] = &[review::RESOURCE_KIND, memory::RESOURCE_KIND, skills::RESOURCE_KIND, acp_inspector::RESOURCE_KIND, tool_diff::RESOURCE_KIND];
 
 /// The view for a resource tab of one of [`RESOURCE_KINDS`], with the handle to focus.
 pub fn open_resource_with_focus(kind: &str, id: &str, window: &mut Window, cx: &mut App) -> Option<(AnyView, gpui::FocusHandle)> {
     match kind {
         review::RESOURCE_KIND => {
             let view = cx.new(|cx| ReviewView::for_session(id.to_string(), cx));
+            let focus = view.focus_handle(cx);
+            Some((view.into(), focus))
+        }
+        memory::RESOURCE_KIND => {
+            let project = (!id.is_empty()).then(|| PathBuf::from(id));
+            let view = cx.new(|cx| memory::MemoryView::new(project, window, cx));
             let focus = view.focus_handle(cx);
             Some((view.into(), focus))
         }

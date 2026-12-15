@@ -16,9 +16,6 @@ use crate::{Drag, Workbench};
 /// A tool that floats over the centre in a narrow window: the sidebar, or the secondary column. It lies
 /// inside the shell, flush with its edges, so the title row and its sidebar toggle stay above it
 /// and take their own clicks (#817), and a press on the backdrop behind it puts it away.
-///
-/// Solid even with glass on, and with a shadow: it floats over the centre, not the desktop, and a
-/// see-through surface showed the editor's text under the tool.
 pub(crate) fn narrow_overlay(
     id: &'static str,
     width: Pixels,
@@ -49,7 +46,7 @@ pub(crate) fn narrow_overlay(
 
 /// What every session row reads, gathered once for the whole list.
 pub(crate) struct SessionRowContext {
-    colors: theme::ThemeColors,
+    pub(crate) colors: theme::ThemeColors,
     /// Sessions showing in a window of their own: their rows cannot open a menu.
     detached: std::collections::HashSet<String>,
     /// The moment the list was drawn, for "3m" and the like.
@@ -71,7 +68,7 @@ impl SessionFilter {
     pub(crate) const ALL: [SessionFilter; 5] =
         [SessionFilter::All, SessionFilter::Running, SessionFilter::NeedsInput, SessionFilter::ReviewReady, SessionFilter::Failed];
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             SessionFilter::All => "All sessions",
             SessionFilter::Running => "Working",
@@ -93,7 +90,7 @@ impl SessionFilter {
 
     /// Whether a session's status is what the filter asks for; a filtered list leaves out the
     /// agents' own sessions, which carry no status of ours.
-    fn matches(self, status: SessionStatus) -> bool {
+    pub(crate) fn matches(self, status: SessionStatus) -> bool {
         match self {
             SessionFilter::All => true,
             SessionFilter::Running => status == SessionStatus::Running,
@@ -189,6 +186,10 @@ pub(crate) fn provider_keys(cx: &mut App) -> Vec<ProviderKey> {
         // The first read asks the OS keychain once per provider, which is slow enough to be
         // worth keeping out of the render that asked; the count arrives with the next frame.
         cx.set_global(ProviderKeys::default());
+        cx.observe_global::<agent_ui::provider_key_dialog::ProviderKeyChanged>(|cx| {
+            refresh_provider_keys(cx);
+            cx.refresh_windows();
+        }).detach();
         cx.defer(|cx| {
             refresh_provider_keys(cx);
             cx.refresh_windows();
@@ -199,10 +200,8 @@ pub(crate) fn provider_keys(cx: &mut App) -> Vec<ProviderKey> {
 
 pub(crate) fn refresh_provider_keys(cx: &mut App) {
     let keychain = ai_providers::secrets::Keychain::shared();
-    let keys = ai_providers::catalog::PROVIDERS
-        .iter()
-        .filter(|provider| provider.requires_api_key)
-        .chain(ai_providers::external_providers().into_iter().filter(|provider| provider.requires_api_key))
+    let keys = agent_ui::provider_key_dialog::providers()
+        .into_iter()
         .filter_map(|provider| {
             let key = ai_providers::secrets::api_key(keychain, provider)?;
             Some(ProviderKey { id: provider.id.to_string(), name: provider.name.to_string(), masked: ai_providers::secrets::mask(&key) })
@@ -215,9 +214,9 @@ pub(crate) fn refresh_provider_keys(cx: &mut App) {
 const PROJECT_SESSION_LIMIT: usize = 5;
 /// How many more rows each "Show more" adds. Every row of the sidebar is built on every frame,
 /// so a list of hundreds is paged rather than opened whole.
-const SESSION_PAGE: usize = 25;
+pub(crate) const SESSION_PAGE: usize = 25;
 /// How long a new rename field keeps its focus through the menu closing.
-const RENAME_FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+pub(crate) const RENAME_FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
 
 impl Workbench {
     /// The sidebar as a column beside the centre, with its resize edge.
@@ -228,7 +227,6 @@ impl Workbench {
         let shown = width * self.sidebar_motion.value();
         let resizing = matches!(self.drag, Some(Drag::Sidebar { .. }));
         let line = if resizing { cx.theme().colors.primary } else { cx.theme().colors.border_strong };
-        let hairline = cx.theme().colors.divider;
         div()
             .relative()
             .flex()
@@ -236,14 +234,13 @@ impl Workbench {
             .h_full()
             .w(shown)
             .overflow_hidden()
-            .rounded_b(metrics::island_radius())
             .flex_row()
             .child(div().flex().flex_col().flex_none().w(width - px(1.)).h_full().child(self.render_sidebar(false, window, cx)))
-            // Inside the shell the sidebar and the centre share a surface; a hairline divides
-            // them, and both sit flush against it.
+            // The column has no surface: it is the window plane the rail is on. The centre's own
+            // border is the line between the two, so the resize edge draws nothing of its own.
             .child(crate::resize_edge(
                 true,
-                hairline,
+                gpui::transparent_black(),
                 div()
                     .id("sidebar-resize")
                     .flex()
@@ -497,8 +494,15 @@ impl Workbench {
                     .gap(px(1.))
                     .pt(px(2.))
                     .children(lists.pinned.iter().map(|session| row(session, self, cx)))
-                    .child(div().pt(px(5.)).pb(px(1.)).px(px(6.)).child(ui::Separator::horizontal())),
+                    .child(div().pt(px(4.)).pb(px(1.)).px(px(6.)).child(ui::Separator::horizontal())),
             );
+        }
+        // Folders sit between the pinned rows and the list itself: a session filed under one is
+        // drawn there and not again below.
+        let folders = self.render_session_folders(project_id.as_ref(), focused_session.as_ref(), emphasized, &rows, window, cx);
+        let folders_shown = folders.is_some();
+        if let Some(folders) = folders {
+            section = section.child(folders);
         }
         let mut list = div().flex().flex_col().gap(px(1.));
         let filter = self.session_filter;
@@ -517,12 +521,14 @@ impl Workbench {
             // carry no status of ours, so they show only under All.
             let mut entries: Vec<(u64, Result<&Session, &agent_ui::outside_sessions::OutsideSession>)> = sessions
                 .iter()
-                .filter(|session| filter.matches(session.status))
+                .filter(|session| filter.matches(session.status) && !self.session_is_filed(session, project_id.as_ref()))
                 .map(|session| (session.last_activity_at, Ok(*session)))
                 .chain(outside.iter().filter(|_| filter == SessionFilter::All).map(|session| (session.updated_ms(), Err(session))))
                 .collect();
             entries.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-            if entries.is_empty() {
+            // A filter that leaves nothing says so -- unless the folders above are answering it,
+            // and the rows are simply all filed.
+            if entries.is_empty() && !folders_shown {
                 list = list.child(
                     div()
                         .px(px(6.))
@@ -535,7 +541,12 @@ impl Workbench {
             let visible = entries.len().min(shown);
             let hidden = entries.len() - visible;
             list = list.children(entries.iter().take(visible).map(|(_, entry)| match entry {
-                Ok(session) => row(session, self, cx),
+                Ok(session) => {
+                    let built = row(session, self, cx);
+                    self.draggable_session_row(session, built, cx)
+                }
+                // An agent's own conversation is not Athas's to file: it has no session here
+                // until it is opened, and then its row is one of the list's.
                 Err(session) => self.render_outside_session_row(session, now, cx),
             }));
             if hidden > 0 || shown > PROJECT_SESSION_LIMIT {
@@ -563,6 +574,36 @@ impl Workbench {
                 );
             }
         }
+        let has_folders = self.state.session_folders_in(project_id.as_ref()).next().is_some();
+        let list = div()
+            .id("sessions-ungrouped")
+            .flex()
+            .flex_col()
+            .rounded(metrics::radius_md())
+            .border_1()
+            .border_color(gpui::transparent_black())
+            // Only worth marking while there is a folder to come out of.
+            .when(has_folders, |this| {
+                this.drag_over::<crate::session_folders::DraggedSession>(move |style, dragged, _, _| {
+                    if dragged.folder.is_some() { style.border_color(colors.border_strong) } else { style }
+                })
+            })
+            .on_drag_move(cx.listener(|this, event: &gpui::DragMoveEvent<crate::session_folders::DraggedSession>, _, cx| {
+                if event.bounds.contains(&event.event.position) {
+                    this.leave_folders(cx);
+                }
+            }))
+            .on_drop(cx.listener(|this, dragged: &crate::session_folders::DraggedSession, _, cx| {
+                cx.stop_propagation();
+                this.file_session_in(&dragged.id, None, cx);
+            }))
+            // A folder dropped past the last one goes to the end of them.
+            .on_drop(cx.listener(|this, dragged: &crate::session_folders::DraggedFolder, _, cx| {
+                cx.stop_propagation();
+                let moved = dragged.id.clone();
+                this.update_state(cx, |state| state.move_session_folder(&moved, None));
+            }))
+            .child(list);
         content = content.child(section.child(list));
 
         let scroll = window.use_keyed_state("sessions-scroll-handle", cx, |_, _| gpui::ScrollHandle::new()).read(cx).clone();
@@ -572,6 +613,15 @@ impl Workbench {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&scroll)
+            // A row carried to the list's top or bottom edge scrolls it, so a folder off screen
+            // is still somewhere to drop.
+            .on_drag_move(cx.listener({
+                let scroll = scroll.clone();
+                move |this, event: &gpui::DragMoveEvent<crate::session_folders::DraggedSession>, _, cx| {
+                    this.scroll_sessions_for_drag(&scroll, event);
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
@@ -589,6 +639,15 @@ impl Workbench {
                                 }
                             })
                             .into(),
+                        ui::MenuItem::new("New folder")
+                            .icon(IconName::FolderPlus)
+                            .on_select({
+                                let weak = weak.clone();
+                                move |window, cx| {
+                                    weak.update(cx, |this, cx| this.new_session_folder(window, cx)).ok();
+                                }
+                            })
+                            .into(),
                         ui::MenuEntry::Separator,
                     ];
                     entries.extend(this.add_project_entries(cx));
@@ -603,7 +662,6 @@ impl Workbench {
             .min_h_0()
             .child(ui::PanelHeader::new("Sessions").flush().more(header_more).trailing(header_actions))
             .child(ui::with_scrollbar_on(list, ui::Scrollbar::new("sessions-scrollbar", &scroll).flush(), ui::Plane::Page).flex_1())
-            .child(self.render_sessions_footer(cx))
     }
 
     /// What a device's row offers: the name it goes by here. This machine takes the name with
@@ -690,35 +748,6 @@ impl Workbench {
         cx.notify();
     }
 
-    /// The rows under the session list: Usage and Accounts each open their menu where they were
-    /// clicked, as Source Control's Stashes row does.
-    fn render_sessions_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.theme().colors.clone();
-        let mut rows: Vec<gpui::AnyElement> = Vec::new();
-        let mut add = |id: &'static str, label: &'static str, icon: IconName, which: fn() -> crate::secondary::Secondary| {
-            let item = SidebarListItem::new(id, label)
-                .leading(Icon::new(icon).size(IconSize::XSmall).color(colors.subtle_foreground))
-                .active(self.secondary_is(id))
-                .on_click(cx.listener(move |this, _, window, cx| this.toggle_secondary(which(), window, cx)));
-            rows.push(div().flex_none().px(metrics::sidebar_inset()).child(item).into_any_element());
-        };
-        add("sessions-usage", "Usage", IconName::Activity, || crate::secondary::Secondary::Usage);
-        add("sessions-accounts", "Accounts", IconName::UserCircle, || crate::secondary::Secondary::Accounts);
-        // Archived sits with them, counted the same way whether or not there is anything in it,
-        // and opens in the same column.
-        add("sessions-archived", "Archived", IconName::Archive, || crate::secondary::Secondary::Archived);
-        // Devices was a section the list unfolded; it is a row here with the rest, and the
-        // machines and their sessions are the panel it opens. The web has no machines to list.
-        #[cfg(not(target_family = "wasm"))]
-        add("sessions-devices", "Devices", IconName::Laptop, || crate::secondary::Secondary::Devices);
-        div().flex().flex_col().flex_none().gap(px(2.)).py(px(4.)).children(rows)
-    }
-
-
-
-    /// What the accounts the agents run on have left, and what the sessions open now have spent.
-    /// Allowances come from the accounts that publish one; everything else reports its own spend,
-    /// since ACP agents and the model APIs publish no quota at all.
     /// What the sessions open now have spent, by agent: the tokens and the cost each agent
     /// reports for its session (`Transcript::usage`). Agents that report neither are left out.
     pub(crate) fn session_spend(&self, cx: &App) -> Vec<AgentSpend> {
@@ -836,8 +865,12 @@ impl Workbench {
     /// draw it (`ATHAS_SNAPSHOT_SIDEBAR_MENU`).
     pub fn show_sidebar_menu(&mut self, which: &str, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         match which {
-            // Usage and Accounts are panels in the secondary column now, not menus.
-            "usage" => self.toggle_secondary(crate::secondary::Secondary::Usage, window, cx),
+            "usage" => {
+                let entries = self.usage_entries(cx);
+                self.show_menu("composer-usage", entries, position, Anchor::BottomRight, window, cx);
+            }
+            #[cfg(not(target_family = "wasm"))]
+            "devices" => self.toggle_secondary(crate::secondary::Secondary::Devices, window, cx),
             "accounts" => self.toggle_secondary(crate::secondary::Secondary::Accounts, window, cx),
             "archived" => self.toggle_secondary(crate::secondary::Secondary::Archived, window, cx),
             "archived-filter" => {

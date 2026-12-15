@@ -1,13 +1,13 @@
 //! Skills: reusable instructions the user attaches to a prompt with `/skill-name`. They come from
-//! the `aiSkills` setting (made in Athas or here), `SKILL.md` files in the project's
-//! `.athas/skills/` and the user's `~/.claude/skills/` (and `~/.athas/skills/`), and enabled skill
-//! extensions.
+//! saved settings, project and user skill directories, and enabled extensions.
 //!
 //! Ported from Athas's `services/skill-library.ts`, `lib/composer-slash-commands.ts` and
 //! `components/skills/skills-command.tsx`.
 
 pub mod marketplace;
 pub mod view;
+
+pub use extensions::skills::{command_name, parse_skill_file};
 
 use std::path::{Path, PathBuf};
 
@@ -81,34 +81,6 @@ pub struct SettingSkill {
     pub other: serde_json::Map<String, Value>,
 }
 
-/// A skill's title as a command: "Write release notes" becomes `write-release-notes`.
-pub fn command_name(title: &str) -> String {
-    let mut name = String::new();
-    for ch in title.trim().chars() {
-        if ch.is_alphanumeric() {
-            name.extend(ch.to_lowercase());
-        } else if !name.ends_with('-') && !name.is_empty() {
-            name.push('-');
-        }
-    }
-    name.trim_end_matches('-').to_string()
-}
-
-/// A `SKILL.md`: its front matter's `name` and `description`, and the instructions after it.
-pub fn parse_skill_file(text: &str) -> (Option<String>, Option<String>, String) {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let Some(rest) = text.strip_prefix("---") else { return (None, None, text.trim().to_string()) };
-    let Some(end) = rest.find("\n---") else { return (None, None, text.trim().to_string()) };
-    let (front, body) = (&rest[..end], &rest[end + 4..]);
-    let field = |key: &str| {
-        front.lines().find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            (name.trim() == key).then(|| value.trim().trim_matches(['"', '\'']).to_string()).filter(|value| !value.is_empty())
-        })
-    };
-    (field("name"), field("description"), body.trim().to_string())
-}
-
 /// The skills saved in the `aiSkills` setting.
 pub fn setting_skills(values: &[Value]) -> Vec<SettingSkill> {
     values.iter().filter_map(|value| serde_json::from_value::<SettingSkill>(value.clone()).ok()).filter(|skill| !skill.title.trim().is_empty()).collect()
@@ -121,6 +93,9 @@ fn skill_files(dir: &Path) -> Vec<PathBuf> {
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                return None;
+            }
             if path.is_dir() {
                 let file = path.join("SKILL.md");
                 file.is_file().then_some(file)
@@ -164,29 +139,46 @@ impl SkillRoots {
     }
 }
 
+pub type ExtensionSkill = (String, extensions::SkillContribution, Option<PathBuf>);
+
 /// Every skill: saved ones, then the project's, the user's and extensions'. A later skill with
 /// the same command as an earlier one is left out.
-pub fn load(settings: &[Value], roots: &SkillRoots, extension_skills: &[(String, String, Option<String>, PathBuf)]) -> Vec<Skill> {
+pub fn load(settings: &[Value], roots: &SkillRoots, extension_skills: &[ExtensionSkill]) -> Vec<Skill> {
     let mut skills: Vec<Skill> = setting_skills(settings)
         .into_iter()
         .map(|skill| Skill { id: skill.id, title: skill.title, description: skill.description.unwrap_or_default(), content: skill.content, source: SkillSource::Settings })
         .collect();
-    if let Some(dir) = roots.project_dir() {
-        skills.extend(skill_files(&dir).iter().filter_map(|path| file_skill(path, SkillSource::Project(path.clone()))));
-    }
-    if let Some(home) = &roots.home {
-        for dir in [home.join(".athas").join("skills"), home.join(".claude").join("skills")] {
-            skills.extend(skill_files(&dir).iter().filter_map(|path| file_skill(path, SkillSource::User(path.clone()))));
+    for (root, source) in [
+        (roots.project.as_ref(), SkillSource::Project as fn(PathBuf) -> SkillSource),
+        (roots.home.as_ref(), SkillSource::User),
+    ] {
+        let Some(root) = root else { continue };
+        for folder in [".athas", ".agents", ".claude", ".codex"] {
+            let dir = root.join(folder).join("skills");
+            skills.extend(skill_files(&dir).into_iter().filter_map(|path| file_skill(&path, source(path.clone()))));
         }
     }
-    for (extension, title, description, file) in extension_skills {
-        if let Some(mut skill) = file_skill(file, SkillSource::Extension(extension.clone())) {
-            skill.title = title.clone();
-            if let Some(description) = description {
-                skill.description = description.clone();
+    for (extension, contribution, folder) in extension_skills {
+        let source = SkillSource::Extension(extension.clone());
+        let mut skill = if let Some(markdown) = &contribution.content {
+            let (_, description, content) = parse_skill_file(markdown);
+            Skill {
+                id: format!("extension:{extension}:{}", contribution.id),
+                title: contribution.name.clone(),
+                description: description.unwrap_or_default(),
+                content,
+                source,
             }
-            skills.push(skill);
+        } else {
+            let Some(folder) = folder else { continue };
+            let Some(skill) = file_skill(&folder.join(&contribution.path), source) else { continue };
+            skill
+        };
+        skill.title = contribution.name.clone();
+        if let Some(description) = &contribution.description {
+            skill.description = description.clone();
         }
+        skills.push(skill);
     }
     let mut seen = std::collections::HashSet::new();
     skills.retain(|skill| !skill.content.trim().is_empty() && seen.insert(skill.command()));
@@ -194,13 +186,8 @@ pub fn load(settings: &[Value], roots: &SkillRoots, extension_skills: &[(String,
 }
 
 /// Enabled skill extensions as `load` takes them, from `extensions::get(cx).skills()`.
-pub fn extension_skills(cx: &gpui::App) -> Vec<(String, String, Option<String>, PathBuf)> {
-    let Some(extensions) = cx.try_global::<extensions::Extensions>() else { return Vec::new() };
-    extensions
-        .skills()
-        .into_iter()
-        .filter_map(|(id, skill, folder)| Some((id, skill.name, skill.description, folder?.join(skill.path))))
-        .collect()
+pub fn extension_skills(cx: &gpui::App) -> Vec<ExtensionSkill> {
+    cx.try_global::<extensions::Extensions>().map(extensions::Extensions::skills).unwrap_or_default()
 }
 
 /// The `aiSkills` setting with `skill` added, or replacing the one with its id.
@@ -265,6 +252,42 @@ mod tests {
         assert_eq!(titles, ["Review", "Release notes", "tests"]);
         assert!(matches!(skills[1].source, SkillSource::Project(_)));
         assert_eq!(skills[2].command(), "tests");
+    }
+
+    #[test]
+    fn shared_skills_follow_project_priority_and_deduplicate_commands() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        for (root, name, body) in [
+            (project.path(), ".agents/skills/check", "project"),
+            (home.path(), ".claude/skills/check", "user"),
+            (home.path(), ".agents/skills/release", "release"),
+            (home.path(), ".codex/skills/.system", "internal"),
+        ] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), body).unwrap();
+        }
+        let roots = SkillRoots { project: Some(project.path().into()), home: Some(home.path().into()) };
+        let skills = load(&[], &roots, &[]);
+        assert_eq!(skills.iter().map(|skill| skill.content.as_str()).collect::<Vec<_>>(), ["project", "release"]);
+    }
+
+    #[test]
+    fn every_bundled_skill_is_usable_without_network_or_an_extracted_folder() {
+        let entries = extensions::Catalog::fixture();
+        let mut commands = std::collections::HashSet::new();
+        for entry in entries.entries() {
+            for skill in entry.manifest.skills() {
+                let installed = (entry.manifest.id.clone(), skill.clone(), None);
+                let skills = load(&[], &SkillRoots::default(), &[installed]);
+                assert_eq!(skills.len(), 1, "{}", skill.id);
+                assert!(!skills[0].content.starts_with("---"));
+                assert_eq!(skills[0].title, skill.name);
+                assert!(commands.insert(skills[0].command()), "duplicate command for {}", skill.id);
+            }
+        }
+        assert!(!commands.is_empty());
     }
 
     #[test]

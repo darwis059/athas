@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use crate::scale::px;
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, InteractiveElement, IntoElement, MouseButton,
+    AnyElement, App, ClickEvent, ElementId, Hsla, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, Pixels, RenderOnce, SharedString, StatefulInteractiveElement, Styled,
     Window, canvas, div, prelude::FluentBuilder,
 };
@@ -47,6 +47,7 @@ pub struct SidebarListItem {
     on_secondary: Option<MouseHandler>,
     clipped: Option<Rc<Cell<bool>>>,
     text_tooltip: Option<SharedString>,
+    indent: Pixels,
 }
 
 impl SidebarListItem {
@@ -70,7 +71,14 @@ impl SidebarListItem {
             on_secondary: None,
             clipped: None,
             text_tooltip: None,
+            indent: px(0.),
         }
+    }
+
+    /// Room before the leading element, for a row nested in a tree.
+    pub fn indent(mut self, indent: Pixels) -> Self {
+        self.indent = indent;
+        self
     }
 
     pub fn leading(mut self, element: impl IntoElement) -> Self {
@@ -139,7 +147,7 @@ impl SidebarListItem {
         self
     }
 
-    /// For the same row in content, such as a project's dashboard: it fills on hover.
+    /// For the same row on the content plane, such as a row on a page: it fills on hover.
     pub fn in_content(mut self) -> Self {
         self.on_page = false;
         self
@@ -221,7 +229,7 @@ impl RenderOnce for SidebarListItem {
         };
         let has_hover_trailing = self.hover_trailing.is_some();
         let outline = self.active && theme::accessibility(cx).differentiate_without_color;
-        let raised_pill = self.on_page && !theme::glass(cx);
+        let raised_pill = self.on_page;
         let hover_fill = settings::sidebar_fills_on_hover(cx);
         let fill = sidebar_hover_fill(cx);
 
@@ -238,7 +246,8 @@ impl RenderOnce for SidebarListItem {
             .items_center()
             .gap(metrics::chrome_gap())
             .min_h(metrics::list_row())
-            .px(px(6.))
+            .px(metrics::chrome_padding_inline())
+            .pl(metrics::chrome_padding_inline() + self.indent)
             .py(px(2.))
             .rounded(metrics::radius_md())
             .text_size(typography::text_sm())
@@ -357,7 +366,6 @@ pub fn sidebar_hover_fill(cx: &App) -> gpui::Hsla {
 pub fn sidebar_row<E: Styled + InteractiveElement>(row: E, active: bool, emphasized: bool, cx: &App) -> E {
     let theme = cx.theme();
     let colors = &theme.colors;
-    let raised_pill = !theme::glass(cx);
     let foreground = colors.foreground;
     if !active {
         let row = row.text_color(colors.muted_foreground);
@@ -368,12 +376,8 @@ pub fn sidebar_row<E: Styled + InteractiveElement>(row: E, active: bool, emphasi
         return row.hover(move |style| style.text_color(foreground));
     }
     let row = row.text_color(foreground);
-    match (emphasized, raised_pill) {
-        (true, true) => row.bg(colors.selected_emphasized).shadow(theme.shadows.raised_inset.clone()),
-        (true, false) => row.bg(colors.selected_emphasized),
-        (false, true) => row.bg(colors.raised).shadow(theme.shadows.raised_inset.clone()),
-        (false, false) => row.bg(colors.selected),
-    }
+    let fill = if emphasized { colors.selected_emphasized } else { colors.raised };
+    row.bg(fill).shadow(theme.shadows.raised_inset.clone())
 }
 
 /// A list's quiet title, such as "Sessions", with its actions at the end.
@@ -470,6 +474,10 @@ impl RenderOnce for SectionHeader {
         let group = SharedString::from(format!("section-{}", self.id));
         div().flex_none().px(metrics::sidebar_inset()).child(
             fold_row(self.id, self.expanded, cx)
+                .role(gpui::Role::Button)
+                .aria_label(self.label.clone())
+                .aria_expanded(self.expanded)
+                .children(crate::inspect::mark(crate::inspect::Role::Button, || self.label.clone()))
                 .group(group.clone())
                 .text_size(typography::text_caption())
                 .child(div().min_w_0().truncate().text_color(subtle).child(self.label))
@@ -502,12 +510,46 @@ pub struct FolderRow {
     label: SharedString,
     count: Option<usize>,
     expanded: bool,
+    /// Drawn in the folder's place, for a folder that was given one.
+    icon: Option<IconName>,
+    /// The colour of that glyph, for a folder that was given one.
+    accent: Option<Hsla>,
+    /// A pin before the count, as a pinned session's row has.
+    pinned: bool,
+    /// Shown in place of the count, such as what a drop would do.
+    note: Option<SharedString>,
+    /// The row while something is being dragged on to it: the fold chevron gives way to the
+    /// folder, and the label is the foreground colour, as a selected row's is.
+    targeted: bool,
+    trailing: Option<AnyElement>,
     on_toggle: Option<ClickHandler>,
+    on_secondary: Option<MouseHandler>,
+    indent: Pixels,
 }
 
 impl FolderRow {
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>, expanded: bool) -> Self {
-        Self { id: id.into(), label: label.into(), count: None, expanded, on_toggle: None }
+        Self {
+            id: id.into(),
+            label: label.into(),
+            count: None,
+            expanded,
+            icon: None,
+            accent: None,
+            pinned: false,
+            note: None,
+            targeted: false,
+            trailing: None,
+            on_toggle: None,
+            on_secondary: None,
+            indent: px(0.),
+        }
+    }
+
+    /// Room before the chevron, for a folder nested in a tree.
+    pub fn indent(mut self, indent: Pixels) -> Self {
+        self.indent = indent;
+        self
     }
 
     pub fn count(mut self, count: usize) -> Self {
@@ -515,8 +557,51 @@ impl FolderRow {
         self
     }
 
+    /// A glyph in the folder's place, such as the one a session folder was given. Unlike the
+    /// folder itself it does not open and shut: the chevron already says that.
+    pub fn icon(mut self, icon: Option<IconName>) -> Self {
+        self.icon = icon;
+        self
+    }
+
+    /// The glyph's colour, for a folder that carries one.
+    pub fn accent(mut self, accent: Option<Hsla>) -> Self {
+        self.accent = accent;
+        self
+    }
+
+    /// Shows a pin before the count, for a folder kept at the top of its list.
+    pub fn pinned(mut self, pinned: bool) -> Self {
+        self.pinned = pinned;
+        self
+    }
+
+    /// A word in the count's place, such as "Move here" while a row is held over the folder.
+    pub fn note(mut self, note: impl Into<SharedString>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+
+    /// Marks the row as what a drop would land in.
+    pub fn targeted(mut self, targeted: bool) -> Self {
+        self.targeted = targeted;
+        self
+    }
+
+    /// The folder's actions, at the row's end while the pointer is on it. A click on one is its
+    /// own and does not fold the folder.
+    pub fn trailing(mut self, element: impl IntoElement) -> Self {
+        self.trailing = Some(element.into_any_element());
+        self
+    }
+
     pub fn on_toggle(mut self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_toggle = Some(Rc::new(handler));
+        self
+    }
+
+    pub fn on_secondary_mouse_down(mut self, handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.on_secondary = Some(Rc::new(handler));
         self
     }
 }
@@ -525,16 +610,50 @@ impl RenderOnce for FolderRow {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = &cx.theme().colors;
         let (subtle, muted) = (colors.subtle_foreground, colors.muted_foreground);
-        let folder = if self.expanded { IconName::FolderOpen } else { IconName::Folder };
+        let folder = match self.icon {
+            Some(icon) => icon,
+            None if self.expanded || self.targeted => IconName::FolderOpen,
+            None => IconName::Folder,
+        };
         let mark = crate::inspect::mark(crate::inspect::Role::Row, || self.label.clone());
+        let group = SharedString::from(format!("folder-{}", self.id));
+        let (label_color, icon_color) = match (self.targeted, self.accent) {
+            (true, _) => (colors.foreground, colors.primary),
+            (false, Some(accent)) => (muted, accent),
+            (false, None) => (muted, subtle),
+        };
+        let note = self.note.clone();
         fold_row(self.id, self.expanded, cx)
+            .pl(px(6.) + self.indent)
             .role(gpui::Role::Button)
             .aria_label(self.label.clone())
             .aria_expanded(self.expanded)
-            .child(Icon::new(folder).size(IconSize::XSmall).color(subtle))
-            .child(div().min_w_0().truncate().text_size(typography::text_sm()).text_color(muted).child(self.label))
-            .children(self.count.map(|count| div().flex_none().text_size(typography::text_caption()).text_color(subtle).child(count.to_string())))
+            .group(group.clone())
+            .child(Icon::new(folder).size(IconSize::XSmall).color(icon_color))
+            .child(div().min_w_0().truncate().text_size(typography::text_sm()).text_color(label_color).child(self.label))
+            .child(div().flex_1())
+            .children(self.pinned.then(|| Icon::new(IconName::Pin).size(IconSize::XSmall).color(subtle)))
+            .children(match (note, self.count) {
+                (Some(note), _) => Some(div().flex_none().text_size(typography::text_caption()).text_color(colors.primary).child(note)),
+                (None, Some(count)) => Some(div().flex_none().text_size(typography::text_caption()).text_color(subtle).child(count.to_string())),
+                (None, None) => None,
+            })
+            .children(self.trailing.map(|actions| {
+                div()
+                    .id("folder-actions")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(2.))
+                    .invisible()
+                    .group_hover(group, |style| style.visible())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(actions)
+            }))
             .when_some(self.on_toggle, |this, handler| this.on_click(move |event, window, cx| handler(event, window, cx)))
+            .when_some(self.on_secondary, |this, handler| {
+                this.on_mouse_down(MouseButton::Right, move |event, window, cx| handler(event, window, cx))
+            })
             .children(mark)
     }
 }

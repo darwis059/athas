@@ -30,61 +30,62 @@ pub(crate) fn render(
     let status = extensions::get(cx).status(&manifest.id, settings::get(cx), cx);
 
     let embedded = view.embedded();
+    let kind = entry.kind;
     let breadcrumb = pane_header(cx)
-        .px(if embedded { px(0.) } else { px(8.) })
+        .px(if embedded { px(0.) } else { metrics::space_lg() })
         .child(
             Button::icon("extension-back", IconName::ArrowLeft)
                 .size(ButtonSize::Small)
-                .tooltip("Back to Extensions")
+                .tooltip("Back to Integrations")
                 .on_click(cx.listener(|this, _, _, cx| this.back(cx))),
         )
-        .child(crumb("extension-crumb-all", "Integrations", colors).on_click(cx.listener(|this, _, _, cx| this.show_category("all", cx))))
-        .child(Icon::new(IconName::ChevronRight).size(IconSize::XSmall).color(colors.subtle_foreground))
-        .child({
-            let kind = entry.kind;
-            crumb("extension-crumb-kind", kind.label(), colors).on_click(cx.listener(move |this, _, _, cx| this.show_category(kind.id(), cx)))
-        })
-        .child(Icon::new(IconName::ChevronRight).size(IconSize::XSmall).color(colors.subtle_foreground))
-        .child(div().min_w_0().truncate().font_weight(typography::MEDIUM).text_color(colors.foreground).child(manifest.display_name.clone()));
-
-    let mut subtitle = format!("{} · v{}", manifest.publisher, manifest.version);
-    if let Some(installed) = status.installed_version.as_ref().filter(|installed| **installed != manifest.version) {
-        subtitle.push_str(&format!(" · v{installed} installed"));
-    }
-
-    let header = div()
-        .flex()
-        .gap(px(16.))
-        .child(extension_icon(entry, px(56.), colors))
         .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(typography::text_lg())
-                                .font_weight(typography::SEMIBOLD)
-                                .text_color(colors.foreground)
-                                .child(manifest.display_name.clone()),
-                        )
-                        .children(status_badge(&status, colors)),
-                )
-                .child(div().text_size(typography::text_sm()).text_color(colors.subtle_foreground).child(subtitle))
-                .child(div().pt(px(2.)).text_size(typography::text_base()).text_color(colors.muted_foreground).child(manifest.description.clone()))
-                .child(render_actions(entry, &status, colors, cx)),
+            ui::Breadcrumb::new("integration-path")
+                .item("Integrations", cx.listener(|this, _, _, cx| this.show_category("all", cx)))
+                .item(kind.label(), cx.listener(move |this, _, _, cx| this.show_category(kind.id(), cx)))
+                .page(manifest.display_name.clone()),
         );
+
+
+    let header = ui::Card::new().layout(ui::CardLayout::Flush).radius(metrics::island_radius()).child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(metrics::space_xl())
+            .p(metrics::space::page())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics::space_xl())
+                    .child(extension_icon(entry, metrics::control_md() * 2., colors))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(metrics::space_sm())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(metrics::space_md())
+                                    .child(div().text_size(typography::text_lg()).font_weight(typography::SEMIBOLD).child(manifest.display_name.clone()))
+                                    .children(status_badge(&status, colors)),
+                            )
+                            .child(div().text_size(typography::text_sm()).text_color(colors.subtle_foreground)
+                                .child(crate::widgets::version_label(entry, &status))),
+                    ),
+            )
+            .child(div().text_size(typography::text_base()).line_height(gpui::relative(1.5)).text_color(colors.muted_foreground).child(manifest.description.clone()))
+            .child(render_actions(entry, &status, colors, cx)),
+    );
 
     let tool_statuses = extensions::get(cx).tool_statuses(&manifest.id);
     // `ExtensionDetailView`: Details first, then what it contributes.
-    let mut sections = vec![section("Contributes", render_contributions(entry, colors, cx), colors)];
+    let mut sections = vec![section("What’s included", render_contributions(entry, colors, cx), colors)];
     if let Some(sandboxes) = render_running_sandboxes(view, entry, &status, colors, cx) {
         let provider = entry.manifest.sandbox_providers().next().map(|provider| provider.id.clone());
         let refresh = provider.map(|provider| {
@@ -96,12 +97,29 @@ pub(crate) fn render(
                 .into_any_element()
         });
         sections.insert(0, section_with_action("Sandboxes", sandboxes, refresh, colors));
+        if let Some(snapshots) = render_saved_snapshots(view, entry, colors, cx) {
+            sections.insert(1, section("Saved Snapshots", snapshots, colors));
+        }
     }
     if let Some(keys) = render_sandbox_keys(view, entry, &status, colors, cx) {
         sections.insert(0, section("API Key", keys, colors));
     }
     if let Some(statuses) = &tool_statuses {
         sections.push(section_with_action("Language Tools", render_tools(&manifest, statuses, colors), tools_action(&manifest.id, statuses, cx), colors));
+    }
+    for skill in manifest.skills() {
+        let Some(markdown) = &skill.content else { continue };
+        let (_, _, instructions) = extensions::skills::parse_skill_file(markdown);
+        let text = instructions.strip_prefix(&format!("# {}\n", skill.name)).unwrap_or(&instructions).trim();
+        if !text.is_empty() {
+            let preview = div()
+                .p(metrics::space_xl())
+                .text_size(typography::text_sm())
+                .line_height(typography::text_sm() * 1.6)
+                .text_color(colors.foreground)
+                .child(text.to_owned());
+            sections.push(section("Instructions", preview.into_any_element(), colors));
+        }
     }
     if let Some(permissions) = render_permissions(&manifest, colors) {
         sections.push(section("Permissions", permissions, colors));
@@ -110,9 +128,9 @@ pub(crate) fn render(
     let body = div()
         .flex()
         .flex_col()
-        .gap(px(20.))
+        .gap(metrics::space::page())
         .w_full()
-        .when(!embedded, |this| this.max_w(px(760.)).mx_auto().px(px(24.)).pt(px(16.)).pb(px(32.)))
+        .when(!embedded, |this| this.max_w(px(800.)).mx_auto().px(metrics::space_2xl()).pt(metrics::space_xl()).pb(metrics::space::broad()))
         .child(header)
         .children(status.error.clone().map(|error| render_error(&manifest.id, error, colors, cx)))
         .children(
@@ -138,18 +156,6 @@ pub(crate) fn render(
         .into_any_element()
 }
 
-fn crumb(id: &'static str, label: &'static str, colors: &ThemeColors) -> gpui::Stateful<gpui::Div> {
-    let hover = colors.foreground;
-    div()
-        .id(id)
-        .flex_none()
-        .px(px(4.))
-        .rounded(metrics::radius())
-        .text_color(colors.subtle_foreground)
-        .hover(move |style| style.text_color(hover))
-        .child(label)
-}
-
 fn render_actions(
     entry: &CatalogEntry,
     status: &ExtensionStatus,
@@ -157,7 +163,7 @@ fn render_actions(
     cx: &mut Context<ExtensionsView>,
 ) -> AnyElement {
     let id = entry.manifest.id.clone();
-    let mut row = div().flex().flex_wrap().items_center().gap(px(8.)).pt(px(8.));
+    let mut row = div().flex().flex_wrap().items_center().gap(metrics::space_md());
 
     if let Some(operation) = status.operation {
         let fraction = match operation {
@@ -183,6 +189,26 @@ fn render_actions(
     }
 
     if !status.installed {
+        if let Some(native) = entry.native_agent() {
+            let guide = native.guide;
+            return row
+                .child(Button::new("native-install-guide", "Installation guide")
+                    .variant(ButtonVariant::Accent)
+                    .size(ButtonSize::Small)
+                    .on_click(move |_: &ClickEvent, _, cx| cx.open_outbound(guide)))
+                .child(Button::new("native-detect", "Check again")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Small)
+                    .on_click(move |_: &ClickEvent, _, cx| {
+                        if let Some(refresh) = cx.try_global::<extensions::AgentHost>().map(|host| host.refresh.clone()) {
+                            refresh(cx);
+                        }
+                    }))
+                .into_any_element();
+        }
+        if let Some(reason) = &status.unavailable {
+            return row.child(div().text_size(typography::text_sm()).text_color(colors.muted_foreground).child(reason.clone())).into_any_element();
+        }
         let install_id = id.clone();
         let size = entry.manifest.package_for(&platform()).map(|package| format!(" · {}", format_size(package.size)));
         row = row.child(
@@ -190,7 +216,7 @@ fn render_actions(
                 .leading_icon(IconName::Download)
                 .variant(ButtonVariant::Accent)
                 .size(ButtonSize::Small)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.install(&install_id, cx))),
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.install(&install_id, window, cx))),
         );
         if let Some(size) = size {
             row = row.child(div().text_size(typography::text_sm()).text_color(colors.subtle_foreground).child(size.trim_start_matches(" · ").to_string()));
@@ -203,7 +229,7 @@ fn render_actions(
     // other buttons; joined they read as the one place this extension is acted on.
     let mut actions: Vec<AnyElement> = Vec::new();
 
-    if status.update_available {
+    if status.can_update() {
         let update_id = id.clone();
         actions.push(
             Button::new("extension-update", "Update")
@@ -211,7 +237,7 @@ fn render_actions(
                 .variant(ButtonVariant::Ghost)
                 .size(ButtonSize::Small)
                 .tone(ui::ButtonTone::Accent)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.install(&update_id, cx)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.install(&update_id, window, cx)))
                 .into_any_element(),
         );
     }
@@ -256,10 +282,12 @@ fn render_actions(
         // A sandbox provider is installed the moment its manifest is: the provider itself is
         // built into Athas. What is still missing is the key, so that is the action an installed
         // one offers. Making the key is a trip to the provider's dashboard.
-        if let Some(url) = manifest.sandbox_providers().find_map(|provider| provider.api_key_url.clone()) {
+        if let Some((provider, url)) = manifest.sandbox_providers().find_map(|provider| Some((provider, provider.api_key_url.clone()?))) {
+            let signed_in = crate::sandbox_actions::has_actions(&provider.id) && extensions::sandboxes::SandboxInventory::get(&provider.id, cx).is_some_and(|account| account.masked_key.is_some());
+            let (label, icon) = if signed_in { ("Boat dashboard", IconName::OpenExternal) } else { ("Get a Key", IconName::Key) };
             actions.push(
-                Button::new("extension-sandbox-key", "Get a Key")
-                    .leading_icon(IconName::Key)
+                Button::new("extension-sandbox-key", label)
+                    .leading_icon(icon)
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Small)
                     .on_click(move |_: &ClickEvent, _, cx| cx.open_outbound(&url))
@@ -310,7 +338,7 @@ fn render_actions(
             .ml(px(4.))
             .text_size(typography::text_sm())
             .text_color(colors.muted_foreground)
-            .child(Switch::new("extension-enabled", enabled).on_change(move |enabled, _, cx| {
+            .child(Switch::new("extension-enabled", enabled).label("Enable extension").on_change(move |enabled, _, cx| {
                 view.update(cx, |view, cx| view.set_enabled(&toggle_id, enabled, cx)).ok();
             }))
             .child(if enabled { "Enabled" } else { "Disabled" }),
@@ -380,16 +408,7 @@ fn section_with_action(title: &'static str, body: AnyElement, action: Option<Any
                 )
                 .children(action),
         )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .rounded(metrics::radius_lg())
-                .border_1()
-                .border_color(colors.divider)
-                .overflow_hidden()
-                .child(body),
-        )
+        .child(ui::Card::new().layout(ui::CardLayout::Flush).radius(metrics::island_radius()).child(body))
         .into_any_element()
 }
 
@@ -424,11 +443,24 @@ fn render_sandbox_keys(
     let rows = providers.into_iter().enumerate().map(|(index, provider)| {
         let id = provider.id.clone();
         let editing = view.editing_key() == Some(id.as_str());
-        let saved = view.sandbox_key(&id);
+        let account = extensions::sandboxes::SandboxInventory::get(&id, cx);
+        let saved = account.as_ref().map(|account| account.masked_key.clone());
+        let unavailable = account.as_ref().is_some_and(|account| account.key_unavailable());
+        #[cfg(not(target_family = "wasm"))]
+        let signs_in = sandbox::providers::signs_in(&id);
+        #[cfg(target_family = "wasm")]
+        let signs_in = false;
+        let signing_in = view.signing_in().filter(|signing| signing.provider == id);
         let detail: SharedString = match &saved {
+            _ if signing_in.is_some() => match signing_in.and_then(|signing| signing.code.clone()) {
+                Some(_) => "Finish signing in in the browser. The page shows this code:".into(),
+                None => format!("Opening {}'s sign-in in the browser…", provider.name).into(),
+            },
             _ if view.checking_key() => format!("Checking the key with {}…", provider.name).into(),
             _ if editing => "The key is kept in this computer's keychain, never in settings.".into(),
             Some(Some(mask)) => format!("Saved in the keychain · {mask}").into(),
+            Some(None) if unavailable => "Couldn’t read the API key. Allow keychain access and try again.".into(),
+            Some(None) if signs_in => "Sign in to create and manage Linux sandboxes here.".into(),
             Some(None) => "Not set. Athas cannot reach this provider without it.".into(),
             None => "Checking the keychain…".into(),
         };
@@ -451,10 +483,45 @@ fn render_sandbox_keys(
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_key_entry(cx))),
                 )
                 .into_any_element()
+        } else if signing_in.is_some() {
+            ui::ButtonGroup::new()
+                .child(
+                    Button::new(("sandbox-sign-in-reopen", index), "Open Page")
+                        .leading_icon(IconName::OpenExternal)
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Small)
+                        .disabled(signing_in.is_some_and(|signing| signing.url.is_none()))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reopen_sign_in(cx))),
+                )
+                .child(ui::ButtonGroupSeparator::new())
+                .child(
+                    Button::new(("sandbox-sign-in-cancel", index), "Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Small)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_sign_in(cx))),
+                )
+                .into_any_element()
+        } else if unavailable {
+            let provider = id.clone();
+            Button::new(("sandbox-retry-key", index), "Retry")
+                .leading_icon(IconName::ArrowClockwise)
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Small)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.refresh_sandboxes(&provider, cx)))
+                .into_any_element()
         } else {
             let has_key = matches!(saved, Some(Some(_)));
             let edit_id = id.clone();
             let remove_id = id.clone();
+            let sign_in_id = id.clone();
+            // Signing in is the way most people have: no dashboard, no copying a key. Pasting
+            // one stays beside it for a key made with narrower scopes.
+            let sign_in = (signs_in && !has_key).then(|| {
+                Button::new(("sandbox-sign-in", index), format!("Sign In with {}", provider.name))
+                    .variant(ButtonVariant::Accent)
+                    .size(ButtonSize::Small)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.start_sign_in(&sign_in_id, cx)))
+            });
             let mut group = ui::ButtonGroup::new().child(
                 Button::new(("sandbox-key-edit", index), if has_key { "Replace" } else { "Add Key" })
                     .leading_icon(IconName::Key)
@@ -470,7 +537,7 @@ fn render_sandbox_keys(
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_key(&remove_id, cx))),
                 );
             }
-            group.into_any_element()
+            div().flex().items_center().gap(metrics::space::cozy()).children(sign_in).child(group).into_any_element()
         };
         let name = div()
             .flex()
@@ -498,7 +565,19 @@ fn render_sandbox_keys(
                     .min_w(px(200.))
                     .gap(px(2.))
                     .child(div().text_color(colors.foreground).child(name))
-                    .child(div().text_color(colors.muted_foreground).child(detail)),
+                    .child(div().text_color(colors.muted_foreground).child(detail))
+                    .children(signing_in.and_then(|signing| signing.code.clone().map(|code| (code, signing.copied))).map(|(code, copied)| {
+                        // The code is the thing to compare with the page, or to type there:
+                        // one click puts it on the clipboard.
+                        div().flex().pt(metrics::space::snug()).child(
+                            Button::new(("sandbox-sign-in-code", index), code)
+                                .leading_icon(if copied { IconName::Check } else { IconName::Copy })
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Small)
+                                .tooltip(if copied { "Copied" } else { "Copy the code" })
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_sign_in_code(cx))),
+                        )
+                    })),
             )
             .child(control)
             .into_any_element()
@@ -544,10 +623,10 @@ fn render_running_sandboxes(
     let needs_key = sandbox::providers::auth(&id) == Some(sandbox::providers::Auth::ApiKey);
     #[cfg(target_family = "wasm")]
     let needs_key = true;
-    if needs_key && view.sandbox_key(&id).flatten().is_none() {
+    let account = extensions::sandboxes::SandboxInventory::get(&id, cx);
+    if needs_key && account.as_ref().is_none_or(|account| account.masked_key.is_none()) {
         return None;
     }
-    let listed = view.provider_sandboxes(&id)?;
     let line = |content: AnyElement| {
         div()
             .flex()
@@ -561,26 +640,75 @@ fn render_running_sandboxes(
             .text_size(typography::text_sm())
             .child(content)
     };
-    if listed.is_empty() {
-        return Some(
-            line(div().text_color(colors.muted_foreground).child("No sandboxes right now.").into_any_element()).into_any_element(),
-        );
-    }
-    let rows = listed.iter().enumerate().map(|(index, sandbox)| {
+    let has_actions = crate::sandbox_actions::has_actions(&id);
+    // What the last action came to, above the rows it was about.
+    let notice = view.sandbox_notice().filter(|_| has_actions).map(|(message, failed)| {
+        line(div().text_color(if *failed { colors.destructive } else { colors.muted_foreground }).child(message.clone()).into_any_element()).into_any_element()
+    });
+    let section = div().flex().flex_col().children(notice);
+    let listed = match account.as_ref().map(|account| account.listed.as_deref()) {
+        Some(Ok(listed)) => listed,
+        result => {
+            let message = match result {
+                Some(Err(error)) => format!("Couldn’t load sandboxes. {error}"),
+                _ => "Loading sandboxes…".to_string(),
+            };
+            return Some(section.child(line(div().text_color(colors.muted_foreground).child(message).into_any_element())).into_any_element());
+        }
+    };
+    let section = if !status.enabled {
+        section.child(line(div().text_color(colors.muted_foreground).child(format!("Enable {} to use it in a chat.", provider.name)).into_any_element()))
+    } else if has_actions {
+        use crate::sandbox_actions::PromptKind;
+        if let Some(prompt) = view.sandbox_prompt().filter(|prompt| prompt.kind == PromptKind::Create) {
+            section.child(crate::sandbox_actions::render_prompt(view, prompt, colors, cx))
+        } else {
+            let create = Button::new("boat-new-sandbox", view.sandbox_busy("").unwrap_or_else(|| "New sandbox".into()))
+                .leading_icon(IconName::Plus)
+                .variant(ButtonVariant::Accent)
+                .size(ButtonSize::Small)
+                .disabled(view.sandbox_busy("").is_some())
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.ask("", PromptKind::Create, window, cx)));
+            if listed.is_empty() {
+                let empty = ui::EmptyState::new("No Boat sandboxes yet")
+                    .message("Create a Linux sandbox here. Open its terminal or select it from the environment menu in a new chat under Sandboxes → Boat.")
+                    .action(create);
+                section.child(div().flex().justify_center().py(metrics::space_lg()).child(empty))
+            } else {
+                let hint = div().flex_1().min_w_0().text_color(colors.muted_foreground)
+                    .child("In a new chat, open the environment menu and choose Sandboxes → Boat.");
+                section.child(line(hint.into_any_element()).child(create))
+            }
+        }
+    } else if listed.is_empty() {
+        let hint = format!("In a new chat, open the environment menu and choose Sandboxes → {} → New sandbox.", provider.name);
+        section.child(line(div().text_color(colors.muted_foreground).child(hint).into_any_element()))
+    } else {
+        section
+    };
+    let rows = listed.iter().enumerate().flat_map(|(index, sandbox)| {
         let stop_id = sandbox.id.clone();
         let provider_id = id.clone();
-        let state: SharedString = if sandbox.is_running() { "Running".into() } else { sandbox.state.clone().into() };
+        let busy = view.sandbox_busy(&sandbox.id);
+        let state: SharedString = match &busy {
+            Some(what) => what.clone(),
+            None if sandbox.is_running() => "Running".into(),
+            None => capitalized(&sandbox.state).into(),
+        };
         let mut detail = vec![sandbox.template.clone()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>();
         if sandbox.cpus > 0 {
             detail.push(format!("{} vCPU", sandbox.cpus));
         }
         if sandbox.memory_mb > 0 {
-            detail.push(format!("{} MB", sandbox.memory_mb));
+            detail.push(match sandbox.memory_mb % 1024 {
+                0 => format!("{} GB", sandbox.memory_mb / 1024),
+                _ => format!("{} MB", sandbox.memory_mb),
+            });
         }
         if let Some(left) = sandbox.ends_at.as_deref().and_then(time_left) {
             detail.push(left);
         }
-        line(
+        let row = line(
             div()
                 .flex()
                 .flex_col()
@@ -598,13 +726,133 @@ fn render_running_sandboxes(
                 .child(div().text_color(colors.subtle_foreground).child(detail.join(" · ")))
                 .into_any_element(),
         )
-        .child(
+        .child(if has_actions {
+            // The thing most often wanted first, then everything else behind `…`.
+            let primary = match sandbox.is_running() {
+                true => Button::new(("sandbox-terminal", index), "Terminal")
+                    .leading_icon(IconName::Terminal)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_shell(&stop_id, cx))),
+                false => Button::new(("sandbox-resume", index), "Resume")
+                    .leading_icon(IconName::Play)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.resume_sandbox(&stop_id, cx))),
+            };
+            let listed = sandbox.clone();
+            let menu_provider = provider_id.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap(metrics::space::snug())
+                .child(primary.variant(ButtonVariant::Ghost).size(ButtonSize::Small).disabled(busy.is_some()))
+                .child(
+                    Button::icon(("sandbox-more", index), IconName::Dots)
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Small)
+                        .tooltip("More")
+                        .disabled(busy.is_some())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.deploy_sandbox_menu(&menu_provider, &listed, window, cx))),
+                )
+                .into_any_element()
+        } else {
             Button::new(("sandbox-stop", index), "Stop")
                 .variant(ButtonVariant::Ghost)
                 .size(ButtonSize::Small)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.stop_sandbox(&provider_id, &stop_id, cx))),
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.stop_sandbox(&provider_id, &stop_id, cx)))
+                .into_any_element()
+        })
+        .into_any_element();
+        let prompt = view
+            .sandbox_prompt()
+            .filter(|prompt| prompt.sandbox == sandbox.id && prompt.kind != crate::sandbox_actions::PromptKind::DeleteSnapshot)
+            .cloned()
+            .map(|prompt| crate::sandbox_actions::render_prompt(view, &prompt, colors, cx));
+        std::iter::once(row).chain(prompt).collect::<Vec<_>>()
+    });
+    Some(section.children(rows).into_any_element())
+}
+
+/// `archived` as a row says it: `Archived`.
+fn capitalized(word: &str) -> String {
+    let mut chars = word.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// The provider's saved snapshots: each can start a new sandbox, or be deleted.
+fn render_saved_snapshots(view: &ExtensionsView, entry: &CatalogEntry, colors: &ThemeColors, cx: &mut Context<ExtensionsView>) -> Option<AnyElement> {
+    let provider = entry.manifest.sandbox_providers().next()?;
+    if !crate::sandbox_actions::has_actions(&provider.id) {
+        return None;
+    }
+    let snapshots = view.saved_snapshots()?;
+    let line = |content: AnyElement| {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(12.))
+            .px(px(12.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(colors.divider)
+            .text_size(typography::text_sm())
+            .child(content)
+    };
+    if snapshots.is_empty() {
+        return Some(
+            line(
+                div()
+                    .text_color(colors.muted_foreground)
+                    .child("Choose Save Snapshot from a sandbox’s ⋯ menu to keep a copy of its disk.")
+                    .into_any_element(),
+            )
+            .into_any_element(),
+        );
+    }
+    let rows = snapshots.iter().enumerate().flat_map(|(index, snapshot)| {
+        let busy = view.sandbox_busy(&snapshot.name);
+        let detail: SharedString = busy.clone().unwrap_or_else(|| snapshot.detail.clone().into());
+        let (start, delete) = (snapshot.name.clone(), snapshot.name.clone());
+        let row = line(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(200.))
+                .gap(px(2.))
+                .child(mono(snapshot.name.clone(), colors))
+                .child(div().text_color(colors.subtle_foreground).child(detail))
+                .into_any_element(),
         )
-        .into_any_element()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(metrics::space::snug())
+                .child(
+                    Button::new(("snapshot-start", index), "New Sandbox")
+                        .leading_icon(IconName::Play)
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Small)
+                        .disabled(!snapshot.ready || busy.is_some())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.start_from_snapshot(&start, cx))),
+                )
+                .child(
+                    Button::icon(("snapshot-delete", index), IconName::Trash)
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Small)
+                        .tooltip("Delete")
+                        .disabled(busy.is_some())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.ask(&delete, crate::sandbox_actions::PromptKind::DeleteSnapshot, window, cx)
+                        })),
+                ),
+        )
+        .into_any_element();
+        let prompt = view
+            .sandbox_prompt()
+            .filter(|prompt| prompt.sandbox == snapshot.name && prompt.kind == crate::sandbox_actions::PromptKind::DeleteSnapshot)
+            .cloned()
+            .map(|prompt| crate::sandbox_actions::render_prompt(view, &prompt, colors, cx));
+        std::iter::once(row).chain(prompt).collect::<Vec<_>>()
     });
     Some(div().flex().flex_col().children(rows).into_any_element())
 }
@@ -749,21 +997,18 @@ fn render_contributions(entry: &CatalogEntry, colors: &ThemeColors, cx: &mut Con
             .as_ref()
             .and_then(|install| install.get("package").or_else(|| install.get("runtime")))
             .and_then(|value| value.as_str())
-            .map(|package| format!("Installs {package}"));
+            .map(|package| format!("Catalog package · {package}"));
         items.push(item(
-            "ACP agent",
+            if entry.native_agent().is_some() { "Native agent" } else { "ACP agent" },
             div().flex().flex_col().gap(px(2.)).child(agent.name.clone()).child(mono(agent.binary_name.clone(), colors)),
             install.map(Into::into),
             colors,
         ));
     }
     for skill in manifest.skills() {
-        let detail = match (&skill.description, skill.tags.is_empty()) {
-            (Some(description), true) => description.clone(),
-            (Some(description), false) => format!("{description} · {}", skill.tags.join(", ")),
-            (None, _) => skill.tags.join(", "),
-        };
-        items.push(item("Skill", div().child(skill.name.clone()), (!detail.is_empty()).then(|| detail.into()), colors));
+        let command = format!("/{}", extensions::skills::command_name(&skill.name));
+        let tags = (!skill.tags.is_empty()).then(|| skill.tags.join(" · ").into());
+        items.push(item("Skill command", mono(command, colors), tags, colors));
     }
     for provider in manifest.sandbox_providers() {
         items.push(item("Sandbox", div().child(provider.name.clone()), provider.description.clone().map(Into::into), colors));

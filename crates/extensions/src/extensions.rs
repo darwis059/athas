@@ -6,12 +6,15 @@
 //! installed, removed, enabled or disabled.
 
 pub mod catalog;
+mod registry;
 mod custom_themes;
 pub mod icon_theme;
 #[cfg(not(target_family = "wasm"))]
 pub mod installer;
 pub mod languages;
 pub mod manifest;
+pub mod sandboxes;
+pub mod skills;
 pub mod store;
 pub mod tools;
 
@@ -33,7 +36,7 @@ pub use icon_theme::{DEFAULT_ICON_THEME, IconTheme};
 pub use languages::{LanguageDefinition, LanguageTools};
 pub use manifest::{
     AgentContribution, ExtensionManifest, McpServerConfig, McpServerContribution,
-    SkillContribution, ToolDescriptor,
+    SkillContribution, ToolDescriptor, split_npm_spec,
 };
 use store::InstalledStore;
 pub use tools::{ToolKind, ToolState, ToolStatuses};
@@ -41,12 +44,11 @@ pub use tools::{ToolKind, ToolState, ToolStatuses};
 /// Where the catalog in use came from.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CatalogSource {
-    /// The copy built into the app.
-    Bundled,
+    Fixture,
+    Empty,
+    Cached,
     Loading,
-    /// The CDN's current catalog.
     Remote,
-    /// The CDN could not be reached; the bundled copy stays in use.
     Failed(SharedString),
 }
 
@@ -64,20 +66,33 @@ pub struct ExtensionStatus {
     pub installed: bool,
     pub enabled: bool,
     pub installed_version: Option<String>,
-    pub update_available: bool,
+    pub update_version: Option<String>,
     pub operation: Option<Operation>,
     pub error: Option<SharedString>,
     /// Why the enterprise policy blocks installing it.
     pub blocked: bool,
     /// An agent found on the machine rather than installed here: nothing of it is ours to remove.
     pub external: bool,
+    /// An agent whose build has no published checksum ([`AgentInstall::unverified`]).
+    pub unverified: bool,
+    pub unavailable: Option<SharedString>,
+}
+
+impl ExtensionStatus {
+    pub fn can_update(&self) -> bool {
+        self.update_version.is_some() && !self.blocked && self.unavailable.is_none()
+    }
+
+    pub fn can_update_in_batch(&self) -> bool {
+        self.can_update() && !self.unverified && self.operation.is_none()
+    }
 }
 
 pub struct Extensions {
-    bundled: Catalog,
+    revision: u64,
     catalog: Catalog,
     source: CatalogSource,
-    /// `None` keeps the bundled catalog (tests, snapshots).
+    /// Tests and snapshots use the local fixture when no URL is configured.
     cdn_base_url: Option<String>,
     store: InstalledStore,
     /// Manifests of installed extensions, read from their folders.
@@ -97,6 +112,8 @@ pub struct Extensions {
     tool_repairs: HashSet<String>,
     /// Counts tool installs that finished, so language servers can be looked for again.
     tools_generation: u64,
+    /// Installed agents without an extension in the current registry.
+    local_agents: Vec<CatalogEntry>,
 }
 
 impl Global for Extensions {}
@@ -107,15 +124,51 @@ pub struct AgentInstall {
     pub installed: bool,
     /// Found on the machine rather than installed by this app, which does not remove it.
     pub external: bool,
+    /// Its build arrives without a published checksum: the first install is taken on trust,
+    /// and pinned, so the surface installing it asks before it starts.
+    pub unverified: bool,
+    pub unavailable: Option<SharedString>,
     pub version: Option<String>,
-    pub update_available: bool,
+    pub update_version: Option<String>,
     pub operation: Option<Operation>,
     pub error: Option<SharedString>,
 }
 
+#[derive(Clone, Debug)]
+pub struct HostedAgent {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub version: Option<String>,
+}
+
+impl HostedAgent {
+    /// The entry the catalog lists it as. `None` for an id that cannot be an extension id.
+    fn entry(self) -> Option<CatalogEntry> {
+        let extension_id = format!("{AGENT_ID_PREFIX}{}", self.id);
+        let manifest: ExtensionManifest = serde_json::from_value(serde_json::json!({
+            "$schema": manifest::SCHEMA_URL,
+            "id": extension_id,
+            "name": self.id,
+            "displayName": self.name,
+            "description": self.description.clone().unwrap_or_else(|| "Locally installed coding agent".into()),
+            "version": self.version.unwrap_or_else(|| "0.0.0".into()),
+            "publisher": "Local",
+            "categories": ["Agent"],
+            "agents": [{ "id": self.id, "name": self.name, "binaryName": self.id, "description": self.description }],
+        }))
+        .ok()?;
+        Some(CatalogEntry { path: format!("agent/{}", self.id), manifest: Arc::new(manifest), icon: None, kind: ExtensionKind::Agent })
+    }
+}
+
+/// What a stand-in agent entry's extension id starts with, so it cannot collide with a real one.
+pub const AGENT_ID_PREFIX: &str = "acp.";
+
 /// The one place that knows whether an agent is installed: the host that runs agents. An agent
 /// extension keeps no install record of its own, so the two cannot disagree; it asks here.
 pub struct AgentHost {
+    pub refresh: std::rc::Rc<dyn Fn(&mut App)>,
     pub status: std::rc::Rc<dyn Fn(&str, &App) -> AgentInstall>,
     pub install: std::rc::Rc<dyn Fn(&str, &mut App)>,
     pub uninstall: std::rc::Rc<dyn Fn(&str, &mut App)>,
@@ -127,6 +180,13 @@ pub fn set_agent_host(host: AgentHost, cx: &mut App) {
     cx.set_global(host);
 }
 
+/// Keep locally installed agents visible even after removal from the registry.
+pub fn set_local_agents(agents: Vec<HostedAgent>, cx: &mut App) {
+    if cx.has_global::<Extensions>() {
+        cx.update_global::<Extensions, _>(|extensions, _| extensions.set_local_agents(agents));
+    }
+}
+
 /// Tells the extension views an agent's install state changed, so they draw it again.
 pub fn agent_host_changed(cx: &mut App) {
     if cx.has_global::<Extensions>() {
@@ -136,11 +196,17 @@ pub fn agent_host_changed(cx: &mut App) {
 
 impl Extensions {
     fn new(dir: Option<PathBuf>, cdn_base_url: Option<String>) -> Self {
-        let bundled = Catalog::bundled();
+        let (catalog, source) = match &cdn_base_url {
+            None => (Catalog::fixture(), CatalogSource::Fixture),
+            Some(url) => match registry::Registry::new(url.clone(), dir.as_deref()).cached() {
+                Some(catalog) => (catalog, CatalogSource::Cached),
+                None => (Catalog::default(), CatalogSource::Empty),
+            },
+        };
         let mut extensions = Self {
-            catalog: bundled.clone(),
-            bundled,
-            source: CatalogSource::Bundled,
+            catalog: catalog.with_native_agents(),
+            revision: 0,
+            source,
             cdn_base_url,
             store: InstalledStore::load(dir),
             installed: HashMap::new(),
@@ -153,6 +219,7 @@ impl Extensions {
             tools: HashMap::new(),
             tool_repairs: HashSet::new(),
             tools_generation: 0,
+            local_agents: Vec::new(),
         };
         extensions.read_installed_manifests();
         extensions.rebuild();
@@ -237,6 +304,10 @@ impl Extensions {
         &self.catalog
     }
 
+    pub fn catalog_revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn catalog_source(&self) -> &CatalogSource {
         &self.source
     }
@@ -260,10 +331,18 @@ impl Extensions {
                     path: id.clone(),
                     kind: ExtensionKind::of(manifest),
                     manifest: manifest.clone(),
-                    icon: self.bundled.get(id).and_then(|entry| entry.icon.clone()),
+                    icon: None,
                 });
             }
         }
+        // Local agents, minus any an extension already contributes under the same id:
+        // that extension's own entry is the richer one, and it installs the same agent.
+        entries.extend(
+            self.local_agents
+                .iter()
+                .filter(|entry| entry.manifest.agents().next().is_some_and(|agent| self.contributed_agent(&agent.id).is_none()))
+                .cloned(),
+        );
         entries
     }
 
@@ -282,10 +361,29 @@ impl Extensions {
         Some((entry.manifest.id.clone(), entry.manifest.display_name.clone()))
     }
 
-    /// The agent an extension contributes, when a host answers for its install state.
+    /// The agent an extension contributes, when a host answers for its install state. A
+    /// registry agent that no extension contributes answers here too, through the entry
+    /// [`set_local_agents`] made for it.
     fn hosted_agent(&self, id: &str, cx: &App) -> Option<String> {
         cx.try_global::<AgentHost>()?;
-        self.catalog.get(id)?.manifest.agents().next().map(|agent| agent.id.clone())
+        let manifest = self
+            .catalog
+            .get(id)
+            .map(|entry| &entry.manifest)
+            .or_else(|| self.local_agents.iter().find(|entry| entry.manifest.id == id).map(|entry| &entry.manifest))?;
+        manifest.agents().next().map(|agent| agent.id.clone())
+    }
+
+    /// The extension contributing the agent `agent_id`, if one does.
+    fn contributed_agent(&self, agent_id: &str) -> Option<&CatalogEntry> {
+        self.catalog.entries().iter().find(|entry| entry.manifest.agents().any(|agent| agent.id == agent_id))
+    }
+
+    /// Replaces the agents the host offers beyond the extension catalog. The entries stand in
+    /// for extensions that do not exist, so the catalog page lists and installs them as it does
+    /// the rest; everything about their install still goes through [`AgentHost`].
+    pub fn set_local_agents(&mut self, agents: Vec<HostedAgent>) {
+        self.local_agents = agents.into_iter().filter_map(|agent| agent.entry()).collect();
     }
 
     pub fn status(&self, id: &str, settings: &settings::Settings, cx: &App) -> ExtensionStatus {
@@ -295,11 +393,13 @@ impl Extensions {
                 installed: install.installed,
                 enabled: install.installed,
                 installed_version: install.version,
-                update_available: install.update_available,
+                update_version: install.update_version,
                 operation: install.operation,
                 error: install.error,
                 blocked: !allowed_by_policy(id, settings),
                 external: install.external,
+                unverified: install.unverified,
+                unavailable: install.unavailable,
             };
         }
         let record = self.store.get(id);
@@ -308,21 +408,24 @@ impl Extensions {
             installed: record.is_some(),
             enabled: record.is_some_and(|record| record.enabled),
             installed_version: record.map(|record| record.version.clone()),
-            update_available: record
+            update_version: record
                 .zip(available)
-                .is_some_and(|(record, available)| manifest::is_newer(available, &record.version)),
+                .filter(|(record, available)| manifest::is_newer(available, &record.version))
+                .map(|(_, available)| available.to_owned()),
             operation: self.operations.get(id).copied(),
             error: self.errors.get(id).cloned(),
             blocked: !allowed_by_policy(id, settings),
             external: false,
+            unverified: false,
+            unavailable: None,
         }
     }
 
     pub fn installed_count(&self, cx: &App) -> usize {
         let hosted = cx.try_global::<AgentHost>();
-        let agents = self
-            .catalog
-            .entries()
+        // Over everything the page lists, local agents included.
+        let listed = self.entries();
+        let agents = listed
             .iter()
             .filter_map(|entry| entry.manifest.agents().next())
             .filter(|agent| hosted.is_some_and(|host| (host.status)(&agent.id, cx).installed))
@@ -420,7 +523,7 @@ impl Extensions {
             .collect()
     }
 
-    /// Every ACP agent the catalog offers; the agent host decides which it can run.
+    /// Every agent the catalog offers; the agent host decides which it can run.
     pub fn catalog_agents(&self) -> Vec<(String, AgentContribution)> {
         self.catalog
             .entries()
@@ -506,7 +609,7 @@ pub fn init(cx: &mut App) {
 }
 
 /// Sets up extensions installed in `dir` (in memory without one), from the CDN at
-/// `cdn_base_url` (only the bundled catalog without one).
+/// `cdn_base_url` (tests and snapshots use a fixture without one).
 pub fn init_with(cx: &mut App, dir: Option<PathBuf>, cdn_base_url: Option<&str>) {
     cx.set_global(Extensions::new(dir, cdn_base_url.map(str::to_string)));
     refresh_themes(cx);
@@ -545,23 +648,26 @@ fn installed_versions(extensions: &Extensions) -> Vec<(String, Option<String>)> 
     installed
 }
 
-/// Loads the CDN's catalog in the background; the bundled one stays in use if that fails.
-#[cfg(not(target_family = "wasm"))]
 pub fn refresh_catalog(cx: &mut App) -> Task<()> {
     let extensions = get(cx);
     let Some(base_url) = extensions.cdn_base_url.clone() else { return Task::ready(()) };
     if extensions.source == CatalogSource::Loading {
         return Task::ready(());
     }
-    let bundled = extensions.bundled.clone();
+    let registry = registry::Registry::new(base_url, extensions.store.dir());
     cx.update_global::<Extensions, _>(|extensions, _| extensions.source = CatalogSource::Loading);
-    let fetch = cx.background_spawn(async move { catalog::fetch(&base_url, &bundled) });
+    #[cfg(not(target_family = "wasm"))]
+    let fetch = cx.background_spawn(async move { registry.fetch() });
     cx.spawn(async move |cx| {
+        #[cfg(not(target_family = "wasm"))]
         let result = fetch.await;
+        #[cfg(target_family = "wasm")]
+        let result = registry.fetch().await;
         let loaded = result.is_ok();
         cx.update_global::<Extensions, _>(|extensions, _| match result {
             Ok(catalog) => {
-                extensions.catalog = catalog;
+                extensions.catalog = catalog.with_native_agents();
+                extensions.revision += 1;
                 extensions.source = CatalogSource::Remote;
                 extensions.rebuild();
             }
@@ -575,7 +681,7 @@ pub fn refresh_catalog(cx: &mut App) -> Task<()> {
                 let extensions = get(cx);
                 let settings = settings::get(cx);
                 let installed = installed_versions(extensions);
-                let updates: Vec<String> = installed.iter().map(|(id, _)| id.clone()).filter(|id| extensions.status(id, settings, cx).update_available).collect();
+                let updates: Vec<String> = installed.iter().map(|(id, _)| id.clone()).filter(|id| extensions.status(id, settings, cx).can_update_in_batch()).collect();
                 telemetry::record_extension_update_check(cx, &installed, &updates);
             });
         }
@@ -614,6 +720,7 @@ pub fn install(id: &str, cx: &mut App) -> Task<Result<()>> {
     });
 
     let (progress_tx, mut progress_rx) = futures::channel::mpsc::unbounded::<f32>();
+    let base_url = get(cx).cdn_base_url.clone();
     let manifest = entry.manifest.clone();
     let task_id = id.clone();
     let work = cx.background_spawn(async move {
@@ -628,7 +735,12 @@ pub fn install(id: &str, cx: &mut App) -> Task<Result<()>> {
             (Some(dir), Some(package)) => installer::install_package(dir, &task_id, &package, &mut |stage| {
                 let _ = progress_tx.unbounded_send(stage.fraction());
             }),
-            (Some(dir), None) => installer::install_manifest(dir, &manifest).map(|()| manifest.as_ref().clone()),
+            (Some(dir), None) => {
+                let mut manifest = manifest.as_ref().clone();
+                installer::resolve_skill_files(&mut manifest, base_url.as_deref(), &entry.path)?;
+                installer::install_manifest(dir, &manifest)?;
+                Ok(manifest)
+            }
             // Without a folder (tests, the web build) the catalog's manifest is all there is.
             (None, _) => Ok(manifest.as_ref().clone()),
         }
@@ -869,40 +981,12 @@ fn primary_language(manifest: &ExtensionManifest) -> String {
     manifest.languages().next().map_or_else(|| manifest.id.clone(), |language| language.id.clone())
 }
 
-/// Installs every installed extension the catalog has a newer version of.
-#[cfg(not(target_family = "wasm"))]
-pub fn update_all(cx: &mut App) -> Task<Result<()>> {
-    let extensions = get(cx);
-    let settings = settings::get(cx);
-    let ids: Vec<String> = extensions
-        .entries()
-        .iter()
-        .map(|entry| entry.manifest.id.clone())
-        .filter(|id| extensions.status(id, settings, cx).update_available)
-        .collect();
-    let tasks: Vec<Task<Result<()>>> = ids.iter().map(|id| install(id, cx)).collect();
-    cx.spawn(async move |_| {
-        let mut first_error = None;
-        for task in tasks {
-            if let Err(error) = task.await {
-                first_error.get_or_insert(error);
-            }
-        }
-        first_error.map_or(Ok(()), Err)
-    })
-}
-
-/// Loads the CDN's catalog a few seconds after start and every six hours, so updates show
-/// (`scheduleExtensionUpdateChecks`).
-#[cfg(not(target_family = "wasm"))]
 pub fn schedule_update_checks(cx: &mut App) {
+    refresh_catalog(cx).detach();
     cx.spawn(async move |cx| {
-        let mut delay = std::time::Duration::from_secs(5);
         loop {
-            cx.background_executor().timer(delay).await;
-            let task = cx.update(refresh_catalog);
-            task.await;
-            delay = std::time::Duration::from_secs(6 * 60 * 60);
+            cx.background_executor().timer(std::time::Duration::from_secs(6 * 60 * 60)).await;
+            cx.update(refresh_catalog).await;
         }
     })
     .detach();
@@ -1153,10 +1237,6 @@ mod web {
 
     const UNSUPPORTED: &str = "Extensions are installed from the desktop app";
 
-    pub fn refresh_catalog(_: &mut App) -> Task<()> {
-        Task::ready(())
-    }
-
     pub fn install(_: &str, _: &mut App) -> Task<Result<()>> {
         Task::ready(Err(anyhow!(UNSUPPORTED)))
     }
@@ -1176,12 +1256,6 @@ mod web {
     pub fn repair_tools(_: &str, _: &mut App) -> Option<Task<ToolStatuses>> {
         None
     }
-
-    pub fn update_all(_: &mut App) -> Task<Result<()>> {
-        Task::ready(Ok(()))
-    }
-
-    pub fn schedule_update_checks(_: &mut App) {}
 }
 
 #[cfg(target_family = "wasm")]
@@ -1193,12 +1267,95 @@ mod tests {
     use crate::installer::tests::{package_for, serve, tarball, theme_manifest};
     use gpui::TestAppContext;
 
+    #[test]
+    fn batch_updates_only_include_available_builds_that_need_no_confirmation() {
+        let mut status = ExtensionStatus { update_version: Some("2.0.0".into()), ..Default::default() };
+        assert!(status.can_update_in_batch());
+        status.operation = Some(Operation::Installing(0.5));
+        assert!(!status.can_update_in_batch());
+        status.operation = None;
+        status.unverified = true;
+        assert!(status.can_update());
+        assert!(!status.can_update_in_batch());
+        status.unverified = false;
+        status.unavailable = Some("Unsupported".into());
+        assert!(!status.can_update_in_batch());
+        status.unavailable = None;
+        status.blocked = true;
+        assert!(!status.can_update());
+    }
+
     fn setup(cx: &mut TestAppContext, dir: Option<PathBuf>) {
         cx.update(|cx| {
             settings::init(cx, settings::Settings::default(), None);
             theme::init(cx, None, Appearance::Dark, false);
             init_with(cx, dir, None);
         });
+    }
+
+    #[gpui::test]
+    async fn native_published_and_installed_entries_survive_restart(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        setup(cx, Some(dir.path().into()));
+        cx.executor().allow_parking();
+        let installed = "athas.skill.debugging";
+        cx.update(|cx| install(installed, cx)).await.unwrap();
+        let fixture = Catalog::fixture();
+        let published = fixture.get("athas.skill.code-review").unwrap();
+        let body = serde_json::json!({"skills/code-review": published.manifest.as_ref()});
+        let base = serve(vec![("/manifests.json", serde_json::to_vec(&body).unwrap())]);
+        let restart = |cx: &mut App| init_with(cx, Some(dir.path().into()), Some(&base));
+        cx.update(restart);
+        cx.update(|cx| {
+            assert_eq!(get(cx).catalog_source(), &CatalogSource::Empty);
+            assert_eq!(get(cx).entries().len(), 1 + catalog::NATIVE_AGENTS.len());
+            for native in catalog::NATIVE_AGENTS {
+                let entry = get(cx).entry(native.extension).unwrap();
+                assert_eq!(entry.manifest.agents[0].binary_name, native.binary);
+            }
+        });
+        cx.update(refresh_catalog).await;
+        cx.update(|cx| assert_eq!(get(cx).catalog_source(), &CatalogSource::Remote));
+        cx.update(restart);
+        cx.update(|cx| {
+            let store = get(cx);
+            assert_eq!(store.catalog_source(), &CatalogSource::Cached);
+            assert_eq!(store.entries().len(), 2 + catalog::NATIVE_AGENTS.len());
+            for native in catalog::NATIVE_AGENTS {
+                let entry = store.catalog.get(native.extension).unwrap();
+                assert!(entry.manifest.agents[0].install.is_none());
+            }
+            assert!(store.catalog.get(&published.manifest.id).is_some());
+            assert!(store.catalog.get(installed).is_none());
+            assert!(store.installed.contains_key(installed));
+        });
+    }
+
+    #[gpui::test]
+    async fn local_agents_join_the_catalog(cx: &mut TestAppContext) {
+        setup(cx, None);
+        let contributed = cx.update(|cx| {
+            get(cx).entries().iter().filter_map(|entry| entry.manifest.agents().next().map(|agent| agent.id.clone())).collect::<Vec<_>>()
+        });
+        let known = contributed.first().cloned().expect("the bundled catalog contributes an agent");
+        let before = cx.update(|cx| get(cx).entries().len());
+        cx.update(|cx| {
+            set_local_agents(
+                vec![
+                    HostedAgent { id: "devin".into(), name: "Devin".into(), description: Some("Devin CLI coding agent".into()), version: Some("1.2.3".into()) },
+                    // Already contributed by an extension: that entry stays the only one.
+                    HostedAgent { id: known.clone(), name: "Duplicate".into(), description: None, version: None },
+                ],
+                cx,
+            );
+        });
+        let entries = cx.update(|cx| get(cx).entries());
+        assert_eq!(entries.len(), before + 1, "one new entry: the agent no extension contributes");
+        let devin = entries.iter().find(|entry| entry.manifest.display_name == "Devin").expect("Devin is in the catalog");
+        assert_eq!(devin.kind, ExtensionKind::Agent);
+        assert_eq!(devin.manifest.id, format!("{AGENT_ID_PREFIX}devin"));
+        assert_eq!(devin.manifest.agents().next().map(|agent| agent.id.as_str()), Some("devin"));
+        assert_eq!(entries.iter().filter(|entry| entry.manifest.display_name == "Duplicate").count(), 0);
     }
 
     /// Puts a theme extension served by a local server into the catalog.
@@ -1268,6 +1425,37 @@ mod tests {
     /// downloads nothing and writes its manifest straight into the extensions folder. Nothing
     /// has to exist on the CDN for it to install.
     #[gpui::test]
+    async fn remote_skill_survives_restart_and_failed_update(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        setup(cx, Some(dir.path().into()));
+        cx.executor().allow_parking();
+        let id = "test.skill.review";
+        let base = serve(vec![("/skills/review/SKILL.md", b"Review this change.".to_vec())]);
+        cx.update(|cx| cx.update_global::<Extensions, _>(|extensions, _| {
+            let mut entry = extensions.catalog.get("athas.skill.code-review").unwrap().clone();
+            let manifest = Arc::make_mut(&mut entry.manifest);
+            manifest.id = id.into();
+            manifest.contributes.skills[0].content = None;
+            entry.path = "skills/review".into();
+            extensions.catalog = Catalog::from_entries(vec![entry]);
+            extensions.cdn_base_url = Some(base);
+        }));
+        cx.update(|cx| install(id, cx)).await.unwrap();
+        cx.update(|cx| cx.update_global::<Extensions, _>(|extensions, _| {
+            let mut entry = extensions.catalog.get(id).unwrap().clone();
+            entry.path = "skills/missing".into();
+            extensions.catalog = Catalog::from_entries(vec![entry]);
+        }));
+        assert!(cx.update(|cx| install(id, cx)).await.is_err());
+        setup(cx, Some(dir.path().into()));
+        cx.update(|cx| {
+            assert_eq!(get(cx).skills()[0].1.content.as_deref(), Some("Review this change."));
+            set_enabled(id, false, cx).unwrap();
+            assert!(get(cx).skills().is_empty());
+        });
+    }
+
+    #[gpui::test]
     async fn installs_a_provider_that_has_no_package(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         setup(cx, Some(dir.path().to_path_buf()));
@@ -1305,6 +1493,7 @@ mod tests {
             let (status, install, uninstall) = (programs.clone(), programs.clone(), programs.clone());
             set_agent_host(
                 AgentHost {
+                    refresh: Rc::new(|_| {}),
                     status: Rc::new(move |agent, _| AgentInstall { installed: status.borrow().iter().any(|id| id == agent), ..AgentInstall::default() }),
                     install: Rc::new(move |agent, _| install.borrow_mut().push(agent.to_string())),
                     uninstall: Rc::new(move |agent, _| uninstall.borrow_mut().retain(|id| id != agent)),
@@ -1370,6 +1559,8 @@ mod tests {
             assert_eq!(extensions.mcp_servers()[0].1.id, "github");
             assert_eq!(extensions.agents()[0].1.id, "claude-acp");
             assert_eq!(extensions.skills()[0].1.path, "SKILL.md");
+            let saved = installer::read_installed_manifest(dir.path(), "athas.skill.debugging").unwrap();
+            assert_eq!(saved.skills().next().unwrap().content.as_deref(), Some(include_str!("../../../extensions/official/skill-debugging/SKILL.md")));
             assert_eq!(extensions.catalog_mcp_servers().len(), 21);
             assert!(dir.path().join("athas.mcp.github/extension.json").is_file());
 

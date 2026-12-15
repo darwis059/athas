@@ -9,13 +9,18 @@ use gpui::{
     SharedString, Window, div, point, prelude::*,
 };
 use theme::{ActiveTheme, ThemeColors};
-use ui::{Button, ButtonSize, ButtonVariant, EmptyState, Icon, IconName, IconSize, Plane, WithScrollbar as _, metrics, typography};
+use ui::{Button, ButtonSize, ButtonVariant, EmptyState, Icon, IconName, IconSize, Plane, metrics, typography};
 
 use crate::{
-    DraftKind, GitPanel, GitSection, RepoState, Section,
-    model::{self, ChangeFile, can_discard, filter_files, matches_query, plural, short_hash, status_letter},
-    repository::{Commit, FileStatus, RemoteOp},
+    DraftKind, GitPanel, GitSection, PanelTab, RepoState, Section,
+    model::{self, ChangeFile, can_discard, filter_files, plural, short_hash, status_letter},
+    repository::{FileStatus, RemoteOp},
 };
+
+/// How many rows one repository shows in the multi-repository panel, where it has no scroll of
+/// its own: enough to work in, few enough that a tree with thousands of changes does not take
+/// the window down with it.
+const EMBEDDED_ROWS: usize = 200;
 
 /// A sidebar bar: the identity row and the toolbars.
 fn bar_height() -> gpui::Pixels { px(32.) }
@@ -108,6 +113,20 @@ struct Row {
     text_tooltip: Option<SharedString>,
 }
 
+/// One line of the Changes list, flattened out of its sections and folders so the list can be
+/// virtualised: every kind of row is one [`metrics::list_row`] tall, so the panel draws the
+/// handful on screen instead of all of them.
+#[derive(Clone, Debug)]
+pub(crate) enum ChangeRow {
+    /// A section's caption, there only when more than one section shows.
+    Header(Section),
+    /// A folder's caption in `gitChangesFolderView`.
+    Folder { key: String, dir: String, count: usize },
+    File { file: ChangeFile, show_dir: bool, nested: bool },
+    /// What the panel is not showing, at the end of an embedded repository's short list.
+    More(usize),
+}
+
 /// Opens a row's menu at a point of the window.
 type RowMenu = std::rc::Rc<dyn Fn(gpui::Point<gpui::Pixels>, &mut Window, &mut gpui::App)>;
 
@@ -158,22 +177,6 @@ impl Row {
 }
 
 impl GitPanel {
-    pub(crate) fn render_header_buttons(&self, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .child(
-                Button::icon("git-refresh", IconName::ArrowClockwise)
-                    .size(ButtonSize::Small)
-                    .plane(Plane::Page)
-                    .tooltip("Refresh")
-                    .disabled(self.reloading)
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-            )
-            .into_any_element()
-    }
-
     /// Git actions, the button that sits against the tool's name.
     pub(crate) fn render_more_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let menu_open = self.menu_is_open("git-actions");
@@ -221,7 +224,7 @@ impl GitPanel {
     /// Changes, which is the panel: the composer, the toolbar and the list, with nothing to
     /// unfold. It was a row you clicked open above its own contents -- a heading for a section
     /// that had no sibling to be chosen over, so the click only ever cost a click.
-    fn render_changes_section(&self, colors: &ThemeColors, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_changes_section(&mut self, colors: &ThemeColors, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The composer, the toolbar and the footer hold still; only the files move. Scrolling the
         // commit box off the top to reach a file, and losing the Commit button with it, made the
         // panel feel like a document rather than a tool.
@@ -232,26 +235,101 @@ impl GitPanel {
             .min_h_0()
             .min_w_0()
             .child(self.render_composer(colors, cx))
-            .child(self.render_changes_toolbar(cx))
-            .child(
-                div()
-                    .id("git-scroll")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    // Without this the longest path sets the width and drags the whole list
-                    // sideways, names and all, off the left of the panel.
-                    .min_w_0()
-                    .overflow_x_hidden()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.changes_scroll)
-                    .child(self.render_changes(colors, window, cx))
-                    .scrollbar_with_on(ui::Plane::Page, &self.changes_scroll),
-            )
+            .map(|this| match self.tab {
+                PanelTab::Changes => this
+                    .child(self.render_tab_strip(Some(self.render_changes_actions(cx)), cx))
+                    .children(self.render_changes_filter(cx))
+                    .child(
+                        div()
+                            .id("git-scroll")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            // Without this the longest path sets the width and drags the whole list
+                            // sideways, names and all, off the left of the panel.
+                            .min_w_0()
+                            .overflow_x_hidden()
+                            .child(self.render_changes(colors, window, cx)),
+                    ),
+                PanelTab::History => {
+                    let body = self.section_body(GitSection::History, cx);
+                    let actions = div().flex().flex_none().items_center().gap(px(2.)).children(body.actions).into_any_element();
+                    this.child(self.render_tab_strip(Some(actions), cx))
+                        .children(body.filters)
+                        .child(self.render_history(body.rows, body.empty, cx))
+                }
+            })
     }
 
-    /// The bar over the list: the file count, the filter behind its button, then Compare.
+    /// The strip under the commit box: the panel's two lists, and the buttons belonging to
+    /// whichever is in front.
+    fn render_tab_strip(&self, trailing: Option<AnyElement>, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut triggers = vec![ui::TabsTrigger::new(PanelTab::Changes.key(), "Changes").count(self.file_count())];
+        if self.is_visible("history") {
+            triggers.push(ui::TabsTrigger::new(PanelTab::History.key(), "History"));
+        }
+        let tabs = ui::Tabs::new("git-tabs", triggers, self.tab.key())
+            .size(ui::TabsSize::Small)
+            .natural()
+            .on_change(cx.listener(|this, value: &SharedString, _, cx| {
+                let tab = if value.as_ref() == PanelTab::History.key() { PanelTab::History } else { PanelTab::Changes };
+                this.show_tab(tab, cx);
+            }));
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .h(bar_height())
+            .pl(px(8.))
+            .pr(px(8.))
+            .child(tabs)
+            .child(div().flex_1().min_w_0())
+            .children(trailing)
+    }
+
+    /// The History tab's commits, scrolling under the strip.
+    fn render_history(&self, rows: Vec<AnyElement>, empty: EmptyState, cx: &mut Context<Self>) -> AnyElement {
+        if rows.is_empty() {
+            return div().flex().flex_1().items_center().justify_center().p(px(16.)).child(empty).into_any_element();
+        }
+        let list = div()
+            .id("git-history-list")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.history_scroll)
+            .px(metrics::sidebar_inset())
+            .pb(px(8.))
+            .gap(px(2.))
+            .children(rows);
+        ui::faded_scroll(list, &self.history_scroll, ui::plane_color(ui::Plane::Page, cx)).flex_1().into_any_element()
+    }
+
+    /// The Changes buttons: the filter behind its button, then Compare.
+    fn render_changes_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.filter_is_open(cx);
+        let filter = Button::icon("git-filter", IconName::Filter)
+            .size(ButtonSize::Small)
+            .plane(Plane::Page)
+            .active(open)
+            .tooltip(if open { "Hide filter" } else { "Filter changes" })
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_filter(window, cx)))
+            .into_any_element();
+        div().flex().flex_none().items_center().gap(px(2.)).child(filter).child(self.render_compare_button(cx)).into_any_element()
+    }
+
+    /// The Changes filter field, under the strip while it is open.
+    fn render_changes_filter(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.filter_is_open(cx).then(|| self.render_toolbar(self.filter_input.clone(), None).into_any_element())
+    }
+
+    /// The bar over the list in a multi-repository section: the file count, the filter behind
+    /// its button, then Compare.
     fn render_changes_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.filter_is_open(cx);
         let filter = Button::icon("git-filter", IconName::Filter)
@@ -278,29 +356,26 @@ impl GitPanel {
         }
     }
 
-    /// The row under the list. History alone: stashes, remotes and tags were three more rows for
-    /// lists you open now and then, and the remote control's menu already holds them.
-    fn render_footer(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut rows: Vec<AnyElement> = Vec::new();
-        if self.is_visible("history") {
-            let item = ui::SidebarListItem::new(GitSection::History.row_id(), GitSection::History.title())
-                .leading(Icon::new(IconName::History).size(IconSize::XSmall).color(colors.subtle_foreground))
-                .active(self.open_section == Some(GitSection::History))
-                .on_click(cx.listener(move |panel, _: &ClickEvent, _, cx| panel.toggle_git_section(GitSection::History, cx)));
-            rows.push(div().flex_none().px(px(8.)).child(item).into_any_element());
-        }
-        div().flex().flex_col().flex_none().gap(px(2.)).py(px(4.)).children(rows)
-    }
-
     /// The header before there are sections (no repository yet, still loading): the tool's
     /// name, so the sidebar's tools all start the same way.
     fn render_title_only(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let actions = self.render_header_buttons(cx);
         let more = self.render_more_button(cx);
-        ui::PanelHeader::new("Source Control").more(more).trailing(actions)
+        ui::PanelHeader::new("Source Control").more(more)
     }
 
-    fn render_identity(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The header of a single repository: the branch is the tool's name here, so the row carries
+    /// the branch selector, the remote control and the actions, and the panel spends no second
+    /// row on a title that only repeats the rail.
+    fn render_single_repo_header(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> impl IntoElement {
+        let more = self.render_more_button(cx);
+        ui::PanelHeader::new("Source Control")
+            .title(self.render_branch_chip(colors, cx))
+            .trailing(self.render_sync_button(cx))
+            .more(more)
+    }
+
+    /// The branch selector: the repository, the branch it is on, and the menu that switches it.
+    fn render_branch_chip(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> impl IntoElement {
         let repo_name = self
             .repo_root()
             .and_then(|root| root.file_name().map(|name| name.to_string_lossy().into_owned()))
@@ -348,7 +423,12 @@ impl GitPanel {
                 move || ui::Tooltip::new(text.clone())
             })
             .on_click(cx.listener(|this, event: &ClickEvent, window, cx| this.show_branches_menu(below(event), Anchor::TopLeft, window, cx)));
+        context
+    }
 
+    /// A repository's own bar, for a section of a multi-repository panel: the branch selector
+    /// and the remote control, where the single-repository panel puts both in its header.
+    fn render_identity(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_none()
@@ -356,7 +436,7 @@ impl GitPanel {
             .gap(px(2.))
             .h(bar_height())
             .px(px(8.))
-            .child(context)
+            .child(self.render_branch_chip(colors, cx))
             .child(div().flex_1())
             .child(self.render_sync_button(cx))
     }
@@ -561,56 +641,66 @@ impl GitPanel {
     }
 
     /// The buttons a section header shows on hover.
+    ///
+    /// Each one looks its files up when it is pressed rather than carrying a copy of them: the
+    /// header is drawn every frame, and a copy of a section meant copying every changed file in
+    /// it, three times over, sixty times a second.
     fn section_actions(&self, section: Section, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match section {
             Section::Conflicts => {
-                let all = self.groups.conflicts().to_vec();
                 vec![
-                    row_button("git-resolve-all", IconName::Plus, "Mark all resolved", cx, move |this, _, _, cx| this.stage_checked(all.clone(), cx))
-                        .into_any_element(),
+                    row_button("git-resolve-all", IconName::Plus, "Mark all resolved", cx, move |this, _, _, cx| {
+                        let all = this.groups.conflicts().to_vec();
+                        this.stage_checked(all, cx)
+                    })
+                    .into_any_element(),
                 ]
             }
             Section::Staged => {
-                let all = self.groups.staged.clone();
                 vec![
                     row_button("git-review-staged", IconName::GitDiff, "Review staged", cx, |this, _, _, cx| this.view_all(git_diff::Scope::Staged, cx))
                         .into_any_element(),
-                    row_button("git-unstage-all", IconName::Minus, "Unstage all", cx, move |this, _, _, cx| this.set_staged(all.clone(), false, cx))
-                        .into_any_element(),
+                    row_button("git-unstage-all", IconName::Minus, "Unstage all", cx, move |this, _, _, cx| {
+                        let all = this.groups.staged.clone();
+                        this.set_staged(all, false, cx)
+                    })
+                    .into_any_element(),
                 ]
             }
             Section::Changes => {
-                let all = self.groups.split_unstaged().0.to_vec();
-                let discardable: Vec<ChangeFile> = all.iter().filter(|file| can_discard(file)).cloned().collect();
                 vec![
                     row_button("git-stash-all", IconName::Stack, "Stash all", cx, |this, _, _, cx| this.stash("WIP from sidebar".into(), None, cx))
                         .into_any_element(),
                     row_button("git-discard-all", IconName::ArrowCounterClockwise, "Discard all", cx, move |this, event, window, cx| {
-                        this.confirm_discard(discardable.clone(), below(event), window, cx)
+                        let discardable: Vec<ChangeFile> = this.groups.split_unstaged().0.iter().filter(|file| can_discard(file)).cloned().collect();
+                        this.confirm_discard(discardable, (below(event), Anchor::TopRight), window, cx)
                     })
                     .into_any_element(),
-                    row_button("git-stage-all", IconName::Plus, "Stage all", cx, move |this, _, _, cx| this.stage_checked(all.clone(), cx))
-                        .into_any_element(),
+                    row_button("git-stage-all", IconName::Plus, "Stage all", cx, move |this, _, _, cx| {
+                        let all = this.groups.split_unstaged().0.to_vec();
+                        this.stage_checked(all, cx)
+                    })
+                    .into_any_element(),
                 ]
             }
             Section::Untracked => {
-                let all = self.groups.split_unstaged().1.to_vec();
                 vec![
-                    row_button("git-stage-untracked", IconName::Plus, "Stage all", cx, move |this, _, _, cx| this.stage_checked(all.clone(), cx))
-                        .into_any_element(),
+                    row_button("git-stage-untracked", IconName::Plus, "Stage all", cx, move |this, _, _, cx| {
+                        let all = this.groups.split_unstaged().1.to_vec();
+                        this.stage_checked(all, cx)
+                    })
+                    .into_any_element(),
                 ]
             }
-            Section::History => Vec::new(),
         }
     }
 
-    fn section_title(section: Section) -> &'static str {
+    pub(crate) fn section_title(section: Section) -> &'static str {
         match section {
             Section::Conflicts => "Conflicts",
             Section::Staged => "Staged",
             Section::Changes => "Changes",
             Section::Untracked => "Untracked",
-            Section::History => "History",
         }
     }
 
@@ -620,14 +710,7 @@ impl GitPanel {
             Section::Staged => self.groups.staged.len(),
             Section::Changes => self.groups.split_unstaged().0.len(),
             Section::Untracked => self.groups.split_unstaged().1.len(),
-            Section::History => self.commits.len(),
         }
-    }
-
-    /// The History search field shows in the section's sticky area once there are more than five
-    /// commits.
-    fn section_has_toolbar(&self, section: Section) -> bool {
-        section == Section::History && self.commits.len() > 5
     }
 
     /// A section's caption, there only when the panel has more than one group. It tells the
@@ -645,49 +728,123 @@ impl GitPanel {
         header.into_any_element()
     }
 
-    /// The History search bar under its header.
-    fn render_history_toolbar(&self) -> gpui::Div {
-        div().h(bar_height()).pl(px(16.)).pr(px(8.)).flex().items_center().child(self.history_filter_input.clone())
+    /// The Changes list, flattened into rows: the sections that have files, each with its
+    /// folder captions when `gitChangesFolderView` is on. The panel keeps the result and
+    /// rebuilds it only when the files, the folds or a setting behind them change
+    /// ([`GitPanel::changes_rows`]).
+    pub(crate) fn change_rows(&self, query: &str) -> Vec<ChangeRow> {
+        let mut rows: Vec<ChangeRow> = Vec::new();
+        if !self.is_visible("changes") {
+            return rows;
+        }
+        let (all_changed, all_untracked) = self.groups.split_unstaged();
+        let mut sections: Vec<Section> = Vec::new();
+        if !all_changed.is_empty() {
+            sections.push(Section::Changes);
+        }
+        if !all_untracked.is_empty() {
+            sections.push(Section::Untracked);
+        }
+        if !self.groups.staged.is_empty() {
+            sections.insert(if self.settings.staged_first { 0 } else { sections.len() }, Section::Staged);
+        }
+        if !self.groups.conflicts().is_empty() {
+            sections.insert(0, Section::Conflicts);
+        }
+
+        // One group on its own needs no caption: the panel is Changes, and a heading over the
+        // only list there is a label for the obvious.
+        let captioned = sections.len() > 1;
+        for section in sections {
+            let collapsed = captioned && self.collapsed_sections.contains(&section);
+            if captioned {
+                rows.push(ChangeRow::Header(section));
+            }
+            if collapsed {
+                continue;
+            }
+            let files = match section {
+                Section::Conflicts => filter_files(self.groups.conflicts(), query),
+                Section::Staged => filter_files(&self.groups.staged, query),
+                Section::Changes => filter_files(all_changed, query),
+                Section::Untracked => filter_files(all_untracked, query),
+            };
+            self.push_file_rows(&mut rows, section, &files);
+        }
+        rows
     }
 
     /// A section's rows: flat with each file's folder beside it, or under folder captions with
     /// `gitChangesFolderView`.
-    fn render_file_rows(&self, section: Section, files: &[&ChangeFile], colors: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
-        // The inset every other row in this panel sits on -- the toolbar, the footer, the folder
-        // captions. Without it the files ran into the panel's left edge and read as overflowing.
-        let mut rows = div().flex().flex_col().px(px(8.)).pb(px(8.));
+    fn push_file_rows(&self, rows: &mut Vec<ChangeRow>, section: Section, files: &[&ChangeFile]) {
         if !self.settings.folder_view {
-            return rows.children(files.iter().map(|file| self.render_file_row(file, true, colors, cx))).into_any_element();
+            rows.extend(files.iter().map(|file| ChangeRow::File { file: (*file).clone(), show_dir: true, nested: false }));
+            return;
         }
         let prefix = match section {
             Section::Conflicts => "conflicts",
             Section::Staged => "staged",
             Section::Untracked => "untracked",
-            Section::Changes | Section::History => "changes",
+            Section::Changes => "changes",
         };
         for (dir, files) in model::folder_groups(files) {
             let nested = !dir.is_empty();
             let key = format!("{prefix}:{dir}");
             let collapsed = nested && self.collapsed_folders.contains(&key);
             if nested {
-                rows = rows.child(
-                    ui::FolderRow::new(SharedString::from(format!("git-folder-{key}")), dir, !collapsed)
-                        .count(files.len())
-                        .on_toggle(cx.listener(move |this, _, _, cx| this.toggle_folder(key.clone(), cx))),
-                );
+                rows.push(ChangeRow::Folder { key: key.clone(), dir, count: files.len() });
             }
             if collapsed {
                 continue;
             }
-            rows = rows.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .when(nested, |this| this.pl(px(12.)))
-                    .children(files.into_iter().map(|file| self.render_file_row(file, false, colors, cx))),
-            );
+            rows.extend(files.into_iter().map(|file| ChangeRow::File { file: file.clone(), show_dir: false, nested }));
         }
-        rows.into_any_element()
+    }
+
+    /// The rows the virtualised list asks for, by their place in [`GitPanel::rows`].
+    fn render_change_rows(&mut self, range: std::ops::Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let colors = cx.theme().colors.clone();
+        let panel = &*self;
+        range.filter_map(|index| panel.rows.get(index)).map(|row| panel.render_change_row(row, &colors, cx)).collect()
+    }
+
+    fn render_change_row(&self, row: &ChangeRow, colors: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
+        // The inset every other row in this panel sits on -- the toolbar, the footer, the
+        // folder captions. Without it the files ran into the panel's left edge and read as
+        // overflowing. A section's caption brings its own.
+        let inset = |element: gpui::Div| element.flex().flex_none().w_full().min_w_0().px(metrics::sidebar_inset());
+        match row {
+            ChangeRow::Header(section) => {
+                let collapsed = self.collapsed_sections.contains(section);
+                self.render_section_header(*section, collapsed, cx)
+            }
+            ChangeRow::Folder { key, dir, count } => {
+                let toggle = key.clone();
+                inset(div())
+                    .child(
+                        ui::FolderRow::new(SharedString::from(format!("git-folder-{key}")), dir.clone(), !self.collapsed_folders.contains(key))
+                            .count(*count)
+                            .on_toggle(cx.listener(move |this, _, _, cx| this.toggle_folder(toggle.clone(), cx))),
+                    )
+                    .into_any_element()
+            }
+            ChangeRow::File { file, show_dir, nested } => inset(div())
+                .when(*nested, |this| this.pl(metrics::sidebar_inset() + px(12.)))
+                .child(self.render_file_row(file, *show_dir, colors, cx))
+                .into_any_element(),
+            ChangeRow::More(count) => div()
+                .flex()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .h(metrics::list_row())
+                .px(metrics::sidebar_inset() + px(6.))
+                .text_size(typography::text_caption())
+                .text_color(colors.subtle_foreground)
+                .child(div().min_w_0().truncate().child(format!("{count} more — filter to reach them")))
+                .into_any_element(),
+        }
     }
 
     fn render_file_row(&self, file: &ChangeFile, show_dir: bool, colors: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
@@ -698,7 +855,7 @@ impl GitPanel {
             let target = file.clone();
             actions.push(
                 row_button(format!("discard-{key}"), IconName::ArrowCounterClockwise, "Discard", cx, move |this, event, window, cx| {
-                    this.confirm_discard(vec![target.clone()], below(event), window, cx)
+                    this.confirm_discard(vec![target.clone()], (below(event), Anchor::TopRight), window, cx)
                 })
                 .into_any_element(),
             );
@@ -768,82 +925,52 @@ impl GitPanel {
             .into_any_element()
     }
 
-    fn render_changes(&self, colors: &ThemeColors, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.filter_input.read(cx).text().to_string();
-        let staged = filter_files(&self.groups.staged, &query);
-        let (changed, untracked) = self.groups.split_unstaged();
-        let (changed, untracked) = (filter_files(changed, &query), filter_files(untracked, &query));
-        let conflicts = filter_files(self.groups.conflicts(), &query);
-        let now = now_seconds();
-
-        let mut children: Vec<AnyElement> = Vec::new();
-        let mut sections: Vec<Section> = Vec::new();
-
-        let show_changes = self.is_visible("changes");
-        if show_changes && self.file_count() == 0 {
-            children.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(2.))
-                    .px(px(12.))
-                    .py(px(24.))
-                    .text_size(typography::text_sm())
-                    .child(div().text_color(colors.muted_foreground).child("Working tree clean"))
-                    .child(div().text_color(colors.subtle_foreground).child("Edit something and it will show up here."))
-                    .into_any_element(),
-            );
+    /// The list itself: every row on screen and no more. A working tree with thousands of
+    /// changes drew every row of every section on every frame before this, which is what made
+    /// the panel unusable on one.
+    fn render_changes(&mut self, colors: &ThemeColors, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.changes_rows(cx);
+        if self.is_visible("changes") && self.file_count() == 0 {
+            return div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.))
+                .px(px(12.))
+                .py(px(24.))
+                .text_size(typography::text_sm())
+                .child(div().text_color(colors.muted_foreground).child("Working tree clean"))
+                .child(div().text_color(colors.subtle_foreground).child("Edit something and it will show up here."))
+                .into_any_element();
         }
-        if show_changes {
-            let (all_changed, all_untracked) = self.groups.split_unstaged();
-            let mut file_sections = Vec::new();
-            if !all_changed.is_empty() {
-                file_sections.push(Section::Changes);
+        // A repository's section of the multi-repository panel has no height of its own to
+        // scroll in -- the workspace panel scrolls every section together -- so it shows the
+        // first rows and says how many it is holding back.
+        if self.embedded {
+            let shown = self.rows.len().min(EMBEDDED_ROWS);
+            let mut rows: Vec<ChangeRow> = self.rows[..shown].to_vec();
+            let held = self.rows[shown..].iter().filter(|row| matches!(row, ChangeRow::File { .. })).count();
+            if held > 0 {
+                rows.push(ChangeRow::More(held));
             }
-            if !all_untracked.is_empty() {
-                file_sections.push(Section::Untracked);
-            }
-            if !self.groups.staged.is_empty() {
-                file_sections.insert(if self.settings.staged_first { 0 } else { file_sections.len() }, Section::Staged);
-            }
-            if !self.groups.conflicts().is_empty() {
-                file_sections.insert(0, Section::Conflicts);
-            }
-            sections.extend(file_sections);
+            return div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .pb(metrics::sidebar_inset())
+                .children(rows.iter().map(|row| self.render_change_row(row, colors, cx)))
+                .into_any_element();
         }
-
-        // One group on its own needs no caption: the panel is Changes, and a heading over the
-        // only list there is a label for the obvious.
-        let captioned = sections.len() > 1;
-        for section in sections {
-            let collapsed = captioned && self.collapsed_sections.contains(&section);
-            let mut block = div().flex().flex_col();
-            if captioned {
-                block = block.child(self.render_section_header(section, collapsed, cx));
-            }
-            // The rows cost a pass over the files, so they are built only while the section is
-            // open or still on its way shut.
-            let id = SharedString::from(format!("git-section-body-{}", Self::section_title(section)));
-            let amount = ui::disclosure_frame(id.clone(), !collapsed, window, cx);
-            if amount > 0. {
-                let mut body = div().flex().flex_col();
-                if self.section_has_toolbar(section) {
-                    body = body.child(self.render_history_toolbar());
-                }
-                body = body.child(div().child(match section {
-                    Section::Conflicts => self.render_file_rows(Section::Conflicts, &conflicts, colors, cx),
-                    Section::Staged => self.render_file_rows(Section::Staged, &staged, colors, cx),
-                    Section::Changes => self.render_file_rows(Section::Changes, &changed, colors, cx),
-                    Section::Untracked => self.render_file_rows(Section::Untracked, &untracked, colors, cx),
-                    Section::History => self.render_history(now, colors, cx).into_any_element(),
-                }));
-                block = block.children(ui::disclosure_body(id, amount, body, window, cx));
-            }
-            children.push(block.into_any_element());
-        }
-
-        div().flex().flex_col().gap(px(2.)).children(children)
+        ui::with_scrollbar_on(
+            gpui::uniform_list("git-changes", self.rows.len(), cx.processor(Self::render_change_rows))
+                .track_scroll(&self.changes_scroll)
+                .flex_1()
+                .pb(metrics::sidebar_inset()),
+            ui::Scrollbar::uniform("git-changes-scrollbar", &self.changes_scroll).flush(),
+            ui::Plane::Page,
+        )
+        .into_any_element()
     }
 
     /// The Changes toolbar's Compare button.
@@ -856,136 +983,6 @@ impl GitPanel {
                 this.show_menu("git-compare", entries, below(event), Anchor::TopRight, window, cx);
             }))
             .into_any_element()
-    }
-
-    fn render_history(&self, now: i64, colors: &ThemeColors, cx: &mut Context<Self>) -> impl IntoElement {
-        let (ahead, _) = self.ahead_behind();
-        let query = self.history_filter_input.read(cx).text().trim().to_lowercase();
-        let commits: Vec<&Commit> = self
-            .commits
-            .iter()
-            .filter(|commit| {
-                query.is_empty()
-                    || matches_query(
-                        &query,
-                        [commit.summary.as_str(), commit.description.as_deref().unwrap_or(""), commit.author.as_str(), commit.email.as_str(), commit.hash.as_str()],
-                    )
-            })
-            .collect();
-        let count = commits.len();
-        let rows = commits.into_iter().enumerate().map(|(index, commit)| {
-            let unpushed = query.is_empty() && index < ahead;
-            let selected = self.open_commit.as_deref() == Some(commit.hash.as_str());
-            let hash = commit.hash.clone();
-            let base = commit.hash.clone();
-            let open = commit.clone();
-            let expanded = selected.then(|| {
-                let totals = self.open_commit_totals;
-                div()
-                    .mt(px(8.))
-                    .flex()
-                    .flex_col()
-                    .children(commit.description.as_deref().map(str::trim).filter(|text| !text.is_empty()).map(|description| {
-                        div()
-                            .mb(px(8.))
-                            .text_size(typography::text_sm())
-                            .line_height(px(16.))
-                            .text_color(colors.muted_foreground)
-                            .line_clamp(6)
-                            .child(description.to_string())
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(typography::text_caption())
-                            .text_color(colors.subtle_foreground)
-                            .children(totals.map(|totals| {
-                                div().flex_none().child(format!("{} file{}", totals.files, if totals.files == 1 { "" } else { "s" }))
-                            }))
-                            .children(totals.and_then(|totals| diff_numbers(totals.additions, totals.deletions, colors)))
-                            .child(
-                                div()
-                                    .ml_auto()
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap(px(2.))
-                                    .child(div().font_family(typography::MONO_FONT).child(short_hash(&commit.hash).to_string()))
-                                    .child(row_button(format!("copy-{hash}"), IconName::Copy, "Copy commit hash", cx, move |this, _, _, cx| {
-                                        this.copy(hash.clone(), cx)
-                                    }))
-                                    .child(row_button(
-                                        format!("branch-{base}"),
-                                        IconName::GitBranch,
-                                        "New branch from this commit",
-                                        cx,
-                                        move |this, _, window, cx| this.start_branch_draft(Some(base.clone()), window, cx),
-                                    )),
-                            ),
-                    )
-            });
-            let dot = div().flex_none().size(px(6.)).rounded_full().bg(colors.primary);
-            let copy_hash = commit.hash.clone();
-            let branch_base = commit.hash.clone();
-            let actions = div()
-                .flex()
-                .items_center()
-                .gap(px(2.))
-                .child(row_button(format!("hover-copy-{}", commit.hash), IconName::Copy, "Copy commit hash", cx, move |this, _, _, cx| this.copy(copy_hash.clone(), cx)))
-                .child(row_button(format!("hover-branch-{}", commit.hash), IconName::GitBranch, "New branch from this commit", cx, move |this, _, window, cx| {
-                    this.start_branch_draft(Some(branch_base.clone()), window, cx)
-                }));
-            let item = ui::SidebarListItem::new(SharedString::from(format!("commit-{}-item", commit.hash)), commit.summary.clone())
-                .leading(ui::Avatar::new(&commit.author).size(px(16.)).image(git_diff::avatar::author_avatar(&commit.email, cx)))
-                .indicator(unpushed.then_some(dot))
-                .detail(commit.author.clone())
-                .trailing(model::relative_date(&commit.date, now))
-                .hover_trailing(actions)
-                .active(selected);
-            div()
-                .id(SharedString::from(format!("commit-{}", commit.hash)))
-                .flex()
-                .flex_col()
-                .w_full()
-                .flex_none()
-                .on_drag(self.commit_drag(&commit), |dragged, _, _, cx| dragged.preview(cx))
-                .on_click(cx.listener(move |this, _, _, cx| this.open_commit(&open, cx)))
-                .child(item)
-                .children(expanded.map(|expanded| div().pl(px(22.)).pr(px(6.)).pb(px(6.)).child(expanded)))
-                .into_any_element()
-        });
-        let accent = colors.accent;
-        let hover = colors.foreground;
-        let searching = !query.is_empty();
-        div()
-            .flex()
-            .flex_col()
-            .children(rows)
-            .when(count == 0, |this| {
-                this.child(
-                    caption(if searching { "No matching commits" } else { "No commits yet" }, colors)
-                        .py(px(16.))
-                        .text_center()
-                        .text_size(typography::text_sm()),
-                )
-            })
-            .when(self.has_more_commits && !searching, |this| {
-                this.child(
-                    div()
-                        .id("git-load-more")
-                        .mt(px(4.))
-                        .py(px(6.))
-                        .rounded(metrics::radius_md())
-                        .text_center()
-                        .text_size(typography::text_sm())
-                        .text_color(colors.subtle_foreground)
-                        .hover(move |style| style.bg(accent).text_color(hover))
-                        .child("Load older commits")
-                        .on_click(cx.listener(|this, _, _, cx| this.load_more_commits(cx))),
-                )
-            })
     }
 
     fn render_branch_draft(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1134,23 +1131,19 @@ impl Render for GitPanel {
                 div().flex().flex_col().flex_1().min_h_0().child(self.render_title_only(cx)).child(missing).into_any_element()
             }
             RepoState::Ready(_) if self.tree.is_some() => {
-                let title = self.render_title_only(cx).into_any_element();
-                let identity = self.render_identity(&colors, cx).into_any_element();
+                let header = self.render_single_repo_header(&colors, cx).into_any_element();
                 let branch_draft = self.render_branch_draft(&colors, cx);
                 let changes = self.render_changes_section(&colors, window, cx).into_any_element();
                 let draft = self.draft.map(|kind| self.render_draft(kind, &colors, cx).into_any_element());
-                let footer = self.render_footer(&colors, cx).into_any_element();
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .child(title)
-                    .child(identity)
+                    .child(header)
                     .children(branch_draft)
                     .child(changes)
                     .children(draft.map(|draft| div().flex_none().px(px(8.)).child(draft)))
-                    .child(footer)
                     .into_any_element()
             }
             _ => div()
@@ -1174,8 +1167,6 @@ impl Render for GitPanel {
         div()
             .id("git-panel")
             .track_focus(&self.focus_handle)
-            // No fill of its own: it sits on the sidebar like the other tools. A surface fill
-            // made it a darker box than Files with glass on, where surface is the more opaque.
             .flex()
             .flex_col()
             .flex_1()

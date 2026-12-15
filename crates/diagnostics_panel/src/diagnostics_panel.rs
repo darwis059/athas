@@ -71,9 +71,7 @@ pub fn visible_groups<'a>(store: &'a DiagnosticsStore, filters: Filters) -> Vec<
 }
 
 /// A path relative to the project, for row labels.
-pub fn display_path(path: &Path, root: Option<&Path>) -> String {
-    root.and_then(|root| path.strip_prefix(root).ok()).unwrap_or(path).to_string_lossy().into_owned()
-}
+pub use util::format::display_path;
 
 pub(crate) fn severity_icon(severity: Severity, cx: &App) -> Icon {
     let colors = &cx.theme().colors;
@@ -687,7 +685,10 @@ impl DiagnosticsPanel {
 
     fn render_entry(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         match self.multibuffer.entry(index) {
-            Some(Entry::Header(section)) => self.render_section_header(section, cx),
+            Some(Entry::Header(section)) => {
+                let header = self.render_section_header(section, cx);
+                self.multibuffer.separated(section, header, cx)
+            }
             Some(Entry::Row(section, row)) => match self.groups.get(section).and_then(|group| group.items.get(row)) {
                 Some(problem) => self.render_problem(*problem, cx),
                 None => div().into_any_element(),

@@ -85,15 +85,7 @@ const LONG_COMMAND: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// `formatTerminalCommandDuration`: `4s`, `2m 05s`, `1h 03m`.
 fn format_duration(duration: std::time::Duration) -> String {
-    let total = (duration.as_millis() as f64 / 1000.).round().max(1.) as u64;
-    let (hours, minutes, seconds) = (total / 3600, (total % 3600) / 60, total % 60);
-    if hours > 0 {
-        format!("{hours}h {minutes:02}m")
-    } else if minutes > 0 {
-        format!("{minutes}m {seconds:02}s")
-    } else {
-        format!("{seconds}s")
-    }
+    util::format::duration((duration.as_millis() as f64 / 1000.).round().max(1.) as u64)
 }
 
 fn describe_command_completion(name: &str, code: Option<i32>, duration: std::time::Duration) -> (String, String, notifications::NotificationKind) {
@@ -456,6 +448,8 @@ pub struct TerminalPanel {
     _save_subscription: Option<Subscription>,
 }
 
+pub struct OutputChanged;
+impl EventEmitter<OutputChanged> for TerminalPanel {}
 impl EventEmitter<TerminalPanelEvent> for TerminalPanel {}
 
 impl Focusable for TerminalPanel {
@@ -500,6 +494,14 @@ impl TerminalPanel {
             (None, None) => panel.new_terminal(None, window, cx),
         }
         panel
+    }
+
+    pub fn recent_output(&self, cx: &App) -> Option<String> {
+        Some(self.active_view()?.read(cx).terminal.recent_text(100))
+    }
+
+    pub fn selected_output(&self, cx: &App) -> Option<String> {
+        self.active_view()?.read(cx).terminal.selection_or_last_command_output()
     }
 
     /// The title of the terminal in front.
@@ -989,6 +991,7 @@ impl TerminalPanel {
 
     fn handle_view_event(&mut self, id: usize, event: &TerminalViewEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            TerminalViewEvent::Output => cx.emit(OutputChanged),
             TerminalViewEvent::TitleChanged => {
                 if self.buffer && self.active == Some(id) {
                     let title = self.title(cx).unwrap_or_default();
@@ -1178,7 +1181,7 @@ impl TerminalPanel {
         self.close_unpinned(ids, window, cx);
     }
 
-    fn close_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ids = self.tabs.iter().map(|tab| tab.id).collect();
         self.close_unpinned(ids, window, cx);
     }

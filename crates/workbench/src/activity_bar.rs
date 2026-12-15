@@ -3,7 +3,7 @@ use gpui::{Context, IntoElement, ParentElement, Styled, Window, div};
 use ui::{Avatar, Button, ButtonSize, IconName, metrics};
 use workspace::SidebarView;
 
-use crate::{ToggleAccountMenu, ToggleTerminal, Workbench};
+use crate::{ToggleAccountMenu, Workbench};
 
 /// Runs the command `id` (`app.downloadUpdate`, …) through the command registry.
 pub(crate) fn run_command(id: &str, window: &mut gpui::Window, cx: &mut gpui::App) {
@@ -75,8 +75,6 @@ impl Workbench {
         let narrow = Self::is_narrow(window);
         let shown = if narrow { self.sidebar_overlay_open } else { self.state.layout.sidebar_visible };
         let active_view = (shown && self.shown_extension_view(cx).is_none()).then_some(self.state.layout.sidebar_view);
-        let terminal_open = self.state.layout.bottom_pane_visible && self.state.layout.bottom_tab == workspace::BottomTab::Terminal;
-        let platform = self.platform;
         // Signed out shows a plain user icon; the avatar needs a name to take its initial from.
         let signed_in_name = match crate::web_chrome::web_chrome(cx) {
             Some(chrome) => (chrome.account_name)(cx),
@@ -89,6 +87,7 @@ impl Workbench {
         };
 
         let tools: Vec<SidebarView> = SidebarView::PROJECT_TOOLS.into_iter().filter(|view| self.tool_available(*view, cx)).collect();
+        let agents_shown = self.tool_available(SidebarView::Agents, cx);
         let item = |view: SidebarView, cx: &mut Context<Self>| {
             let button = match view {
                 SidebarView::Agents => Button::icon("activity-agents", IconName::ChatBubbleText),
@@ -130,7 +129,7 @@ impl Workbench {
                     .items_center()
                     .gap(metrics::chrome_gap_tight())
                     .pt(metrics::chrome_gap_tight())
-                    .child(item(SidebarView::Agents, cx))
+                    .children(agents_shown.then(|| item(SidebarView::Agents, cx)))
                     .children(tools.into_iter().map(|view| item(view, cx)))
                     .children(extension_items),
             )
@@ -159,20 +158,6 @@ impl Workbench {
                             .tooltip_side(ui::TooltipSide::Right)
                             .tooltip_quick()
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::ShowExtensions), cx)),
-                    )
-                    .child(
-                        Button::icon("toggle-terminal", IconName::TerminalWindow)
-                            .size(ButtonSize::Large)
-                            .icon_size(rail_icon())
-                            .variant(ui::ButtonVariant::Chrome)
-                            .quiet_hover()
-                            .filled_when_active()
-                            .active(terminal_open)
-                            .tooltip(if terminal_open { "Hide Terminal" } else { "Show Terminal" })
-                            .tooltip_side(ui::TooltipSide::Right)
-                            .tooltip_quick()
-                            .shortcut(platform.shortcut("⌘J", "Ctrl+J"))
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleTerminal), cx)),
                     )
                     .child(
                         (if signed_out {

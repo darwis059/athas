@@ -16,7 +16,10 @@ test findings (`REMAINING.md`, `BUGS.md`, `BUGHUNT.md`), the task log (`WORKLOG.
 (`PORTING.md`, regenerate with `python3 .notes/scripts/porting.py`), the file-by-file audits
 (`audits/`) and `visual-parity.md`. `.notes/scripts/disk.sh` reports and sweeps the build caches:
 `target/` grows by GBs per build and cargo never collects the dead artifacts, so sweep instead of
-`cargo clean` (a sweep keeps the newest artifacts; a clean costs a cold rebuild).
+`cargo clean` (a sweep keeps the newest artifacts; a clean costs a cold rebuild). Most of the
+dead weight is the fingerprint directories under `target/debug/build` and the old incremental
+sessions, which `cargo sweep` does not know about; `disk.sh sweep` prunes those too (and
+`disk.sh prune` does only that, skipping itself while a build is running).
 
 ## Iteration loop (the user tests the running app)
 
@@ -76,6 +79,7 @@ target/debug/athas-cli dev windows                        # which window, projec
 target/debug/athas-cli dev screenshot out.png --clip 0,0,520,420
 target/debug/athas-cli dev describe --role button         # the controls: name, place, reachable
 target/debug/athas-cli dev click --name "Open project…"   # or click 171,20; also hover, scroll, key, type
+target/debug/athas-cli dev drag 170,198 170,96            # press, carry, let go; --hold keeps it down, `drop` lets go
 target/debug/athas-cli dev command workbench.toggleDiagnostics
 target/debug/athas-cli dev a11y                           # the accessibility tree a screen reader gets
 target/debug/athas-cli dev wait --stable                  # until the window stops changing
@@ -98,8 +102,11 @@ beside it: look at both. Keep captures under
 What counts as having checked a change:
 
 - `dev windows` first: the project is the one you mean, and `commit` is the build you mean.
-- The step under test is done with real input (`click`, `key`, `type`). `dev command` gets the
-  window into position; it does not prove what a click does.
+- The step under test is done with real input (`click`, `key`, `type`, `drag`). `dev command`
+  gets the window into position; it does not prove what a click does.
+- A drag is carried out with the pointer down, so `drag … --hold` and a screenshot catch what
+  the drop would land in; `drop` then lets go. Read the row's place from `describe` immediately
+  before the drag: a list that sorts by recency moves under you.
 - The same steps before the change and after it. For a bug, see it fail first.
 - Look at every image you report on, and say what was real input, what was a shortcut, and what
   you did not check.
@@ -182,6 +189,13 @@ and copying the gallery is how a surface ends up looking like the rest of the ap
 - **Spacing is `metrics::space`**, radii and sizes are the other `metrics` constants, colours are
   `cx.theme().colors`. A literal `px(14.)` or a hand-mixed colour is how two surfaces that should
   match stop matching.
+- **A control stands on the control ladder** (`metrics::control_xs/sm/md/lg` = 20/24/28/32) and
+  takes its corner from its height (`metrics::control_radius`): 20 rounds at 4, 24 and 28 at 6,
+  32 at 8, after Apple's rule that a corner belongs to the size of the thing it is on. `Button`
+  and `Tabs` share one `SizeSpec`, so a chip is a button-shaped chip -- give a strip the size of
+  the buttons it sits with (`TabsSize::Small` beside `ButtonSize::Small`, `Medium` for a page's
+  own navigation). A pill is for the things that are capsules whatever their size: a search
+  field, a badge, a document tab.
 - A hand-rolled version of something `ui` has is a bug even when it looks right: it will not
   follow the next theme, token or shape change.
 

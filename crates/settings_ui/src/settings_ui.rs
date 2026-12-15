@@ -158,9 +158,6 @@ fn option_label(key: &str, value: &str, label: &str) -> String {
     }
 }
 
-/// Settings of the "ai" page that the AI settings view draws itself.
-const AI_VIEW_KEYS: &[&str] = &["aiCustomModelId", "aiCompletion", "aiUserRules"];
-
 /// The font picker open over a row, and the setting it sets.
 struct OpenFontPicker {
     key: &'static str,
@@ -190,7 +187,6 @@ fn drawn_as_row(def: &SettingDef) -> bool {
     def.kind != SettingKind::View
         && !matches!(def.tab, "account" | "team")
         && !(def.tab == "keyboard" && def.key.is_none())
-        && !(def.tab == "ai" && def.key.is_none_or(|key| AI_VIEW_KEYS.contains(&key)))
 }
 
 /// Rows only an account with the plan sees (`canShowSettingsTab`): Enterprise Controls and the
@@ -205,8 +201,6 @@ fn visible_with_access(def: &SettingDef, enterprise: bool, collaboration: bool) 
         _ => enterprise || collaboration,
     }
 }
-
-/// The catalog category an Integrations section stands for (`ExtensionKind::id`).
 
 /// The search target of a row a page's view draws: the first row of its section the page draws
 /// itself, or the view.
@@ -252,6 +246,7 @@ pub struct SettingsView {
     shells: Vec<terminal_view::Shell>,
     scroll: ScrollHandle,
     nav_scroll: ScrollHandle,
+    ai_target: Option<&'static str>,
     jump: Option<Jump>,
     jump_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     flash: Option<usize>,
@@ -283,6 +278,8 @@ fn page_icon(page: &str) -> IconName {
     match page {
         "general" => IconName::Settings,
         "account" => IconName::UserCircle,
+        "billing" => IconName::CreditCard,
+        "integrations" => IconName::PlugsConnected,
         "appearance" => IconName::PaintBrush,
         "notifications" => IconName::Bell,
         "editor" => IconName::CodeBlock,
@@ -297,12 +294,14 @@ fn page_icon(page: &str) -> IconName {
 }
 
 fn page_title(page: &str) -> &'static str {
+    if page == "billing" { return "Billing & usage"; }
+    if page == "integrations" { return "Integrations"; }
     SETTINGS_PAGES.iter().find(|(id, _)| *id == page).map_or("Settings", |(_, title)| title)
 }
 
 /// The order the page list shows the pages in (`SETTINGS_NAVIGATION_ORDER`).
-const NAVIGATION_ORDER: [&str; 12] =
-    ["general", "appearance", "notifications", "keyboard", "editor", "file-explorer", "terminal", "git", "ai", "account", "team", "advanced"];
+const NAVIGATION_ORDER: [&str; 14] =
+    ["general", "appearance", "notifications", "keyboard", "editor", "file-explorer", "terminal", "git", "ai", "account", "billing", "integrations", "team", "advanced"];
 
 /// Pages merged into others, with the page that took them in (`MERGED_SETTINGS_TABS`), so an
 /// old link, command or saved last page still opens.
@@ -320,6 +319,8 @@ const MERGED_PAGES: [(&str, &str); 8] = [
 /// The page id as `SETTINGS_PAGES` spells it, when `page` names one or a page merged into one
 /// (`resolveSettingsPage`).
 pub fn known_page(page: &str) -> Option<&'static str> {
+    if page == "billing" { return Some("billing"); }
+    if page == "integrations" { return Some("integrations"); }
     let page = MERGED_PAGES.iter().find(|(old, _)| *old == page).map_or(page, |(_, now)| now);
     SETTINGS_PAGES.iter().find(|(id, _)| *id == page).map(|(id, _)| *id)
 }
@@ -566,6 +567,7 @@ impl SettingsView {
             control_bounds: Rc::default(),
             stacked: false,
             advanced_open: false,
+            ai_target: None,
             jump: None,
             jump_bounds: Rc::new(Cell::new(None)),
             flash: None,
@@ -661,6 +663,8 @@ impl SettingsView {
     /// Shows a page and remembers it for next time (`lastSettingsTab`).
     pub fn set_page(&mut self, page: &'static str, cx: &mut Context<Self>) {
         self.page = page;
+        self.ai_target = None;
+        self.jump = None;
         self.importer = None;
         self.advanced_open = false;
         self.scroll.set_offset(point(px(0.), px(0.)));
@@ -699,6 +703,10 @@ impl SettingsView {
         // Hidden is not gone: a row the page keeps behind Advanced opens it to be scrolled to.
         if settings::is_advanced(def) {
             self.advanced_open = true;
+        }
+        if def.tab == "ai" && !drawn_as_row(def) {
+            self.ai_target = def.section;
+            return;
         }
         let target = if def.kind == SettingKind::View { view_target(def) } else { JumpTarget::Row(index) };
         // The theme cards head Appearance, and the catalog its own categories; both open at the top.
@@ -1153,6 +1161,7 @@ impl SettingsView {
                 let inverted = def.kind == SettingKind::InvertedToggle;
                 let on = value.and_then(|v| v.as_bool()).unwrap_or(false) != inverted;
                 Switch::new(("setting-switch", index), on)
+                    .label(def.label)
                     .disabled(!enabled)
                     .on_change(move |checked, _, cx| Self::set_switch(key, checked != inverted, cx))
                     .into_any_element()
@@ -1516,8 +1525,6 @@ impl SettingsView {
     }
 
     fn render_sections(&mut self, defs: Vec<(usize, &'static SettingDef)>, words: &[&str], window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let colors = cx.theme().colors.clone();
-        let shadow = cx.theme().shadows.raised.clone();
         let mut sections: Vec<(&'static str, Option<&'static str>, Vec<(usize, &'static SettingDef)>)> = Vec::new();
         for (index, def) in defs {
             match sections.last_mut() {
@@ -1564,34 +1571,7 @@ impl SettingsView {
                 }
                 let danger = tab == "advanced" && title == Some("Reset");
                 let card_radius = metrics::island_radius() + gpui::px(settings::get(cx).shell_border_width as f32);
-                elements.push(div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .children(title.map(|title| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .min_h(px(24.))
-                            .px(px(12.))
-                            .text_size(typography::text_sm())
-                            .font_weight(typography::MEDIUM)
-                            // A destructive zone's title reads in the destructive colour (`tone="danger"`).
-                            .text_color(if danger { colors.destructive } else { colors.muted_foreground })
-                            .child(title)
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .rounded(card_radius)
-                            // take the content plane, which the centre the page now fills is.
-                            .bg(colors.raised)
-                            .shadow(shadow.clone())
-                            .overflow_hidden()
-                            .children(children),
-                    )
-                    .into_any_element());
+                elements.push(ui::settings_section(title, children, card_radius, danger, cx).into_any_element());
                 // The terminal's own profiles sit between Launch and Typography.
                 if words.is_empty() && tab == "terminal" && title == Some("Launch") {
                     let profiles = self.terminal_profiles.get_or_insert_with(|| cx.new(TerminalProfiles::new)).clone();
@@ -1613,6 +1593,9 @@ impl SettingsView {
     fn page_views(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match self.page {
             "keyboard" => vec![self.keybindings_editor(window, cx).into_any_element()],
+            // AI off leaves the page holding only its own switch; the view below it has nothing
+            // left to configure.
+            "ai" if cx.try_global::<settings::SettingsStore>().is_some_and(|_| !settings::get(cx).core_features.ai_chat) => Vec::new(),
             "ai" => {
                 let scroll = self.scroll.clone();
                 let view = self.ai.get_or_insert_with(|| {
@@ -1621,9 +1604,17 @@ impl SettingsView {
                     view.update(cx, |view, _| view.set_page_scroll(scroll));
                     view
                 });
+                if let Some(section) = self.ai_target.take() {
+                    view.update(cx, |view, cx| view.show_section(section, cx));
+                }
                 vec![view.clone().into_any_element()]
             }
+            "integrations" => cx.try_global::<WebsiteAccountView>().map(|view| vec![view.integrations.clone().into_any_element()]).unwrap_or_default(),
+            "billing" => cx.try_global::<WebsiteAccountView>().map(|view| vec![view.billing.clone().into_any_element()]).unwrap_or_default(),
             "account" => {
+                if let Some(view) = cx.try_global::<WebsiteAccountView>() {
+                    return vec![view.account.clone().into_any_element()];
+                }
                 let (account, sharing) = self.account.get_or_insert_with(|| {
                     (cx.new(account::AccountSettings::new), cx.new(collaboration::SharingSettings::new))
                 });
@@ -1638,12 +1629,22 @@ impl SettingsView {
     }
 }
 
+pub struct WebsiteAccountView {
+    pub account: gpui::AnyView,
+    pub billing: gpui::AnyView,
+    pub integrations: gpui::AnyView,
+}
+impl gpui::Global for WebsiteAccountView {}
+
 impl SettingsView {
     /// Pages a plan takes away cannot stay in front of the user.
     fn settle_page(&mut self, cx: &App) {
         let team_access = account::AccountStore::global(cx)
             .and_then(|store| store.read(cx).subscription().cloned())
             .is_some_and(|subscription| subscription.enterprise.has_access || subscription.collaboration.as_ref().is_some_and(|team| team.enabled));
+        if matches!(self.page, "billing" | "integrations") && cx.try_global::<WebsiteAccountView>().is_none() {
+            self.page = "account";
+        }
         if self.page == "team" && !team_access {
             self.page = "general";
         }
@@ -1656,6 +1657,10 @@ impl SettingsView {
             .is_some_and(|subscription| subscription.enterprise.has_access || subscription.collaboration.as_ref().is_some_and(|team| team.enabled));
         let mut pages: Vec<(&'static str, &'static str)> =
             SETTINGS_PAGES.iter().copied().filter(|(id, _)| *id != "team" || team_access).collect();
+        if cx.try_global::<WebsiteAccountView>().is_some() {
+            pages.push(("billing", page_title("billing")));
+            pages.push(("integrations", page_title("integrations")));
+        }
         pages.sort_by_key(|(id, _)| NAVIGATION_ORDER.iter().position(|page| page == id).unwrap_or(NAVIGATION_ORDER.len()));
         pages
     }
@@ -1764,7 +1769,7 @@ impl SettingsView {
             .font_family(typography::ui_font())
             .text_color(colors.foreground)
             .when(narrow, |this| this.w_full())
-            .when(!narrow && in_window, |this| this.w(px(208.)).h_full().bg(colors.window))
+            .when(!narrow && in_window, |this| this.w(px(208.)).h_full().bg(colors.surface))
             // In the workbench the pane around it sets the surface and the width.
             .when(!in_window, |this| this.size_full().min_h_0())
             .when(!in_window, |this| {
@@ -2083,6 +2088,18 @@ mod tests {
     }
 
     #[test]
+    fn ai_search_distinguishes_page_rows_from_custom_sections() {
+        let ai = |label| SETTING_DEFS.iter().find(|def| def.tab == "ai" && def.label == label).unwrap();
+        assert!(drawn_as_row(ai("AI Features")));
+        for label in ["User rules", "Tab completion", "MCP Servers", "Agents", "Skills", "Codex", "Ollama"] {
+            let def = ai(label);
+            assert!(!drawn_as_row(def));
+            assert!(def.section.is_some());
+            assert!(search_score(label, def) > 0);
+        }
+    }
+
+    #[test]
     fn multi_cursor_keys_are_named_for_the_platform() {
         let alt = option_label("editorMultiCursorModifier", "alt", "Alt");
         assert_eq!(alt, if cfg!(target_os = "macos") { "Option" } else { "Alt" });
@@ -2094,6 +2111,7 @@ mod tests {
         assert_eq!(known_page("enterprise"), Some("team"));
         assert_eq!(known_page("sharing"), Some("account"));
         assert_eq!(known_page("editor"), Some("editor"));
+        assert_eq!(known_page("integrations"), Some("integrations"));
         assert_eq!(known_page("nope"), None);
     }
 }

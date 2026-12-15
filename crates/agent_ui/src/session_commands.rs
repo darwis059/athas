@@ -16,11 +16,9 @@ actions!(
     agent,
     [
         OpenChatTranscript,
-        ToggleFollowAgent,
         CycleAgentMode,
         LogOutOfAgent,
         RestartAgent,
-        ImportAgentSession,
         OpenAgentCliInTerminal,
         ShowSessionChanges,
         SetProviderApiKey,
@@ -29,11 +27,9 @@ actions!(
 
 pub(crate) fn register(cx: &mut App) {
     keymap::register(cx, "ai.openChatTranscript", OpenChatTranscript);
-    keymap::register(cx, "ai.toggleFollowAgent", ToggleFollowAgent);
     keymap::register(cx, "ai.cycleAgentMode", CycleAgentMode);
     keymap::register(cx, "ai.logOutOfAgent", LogOutOfAgent);
     keymap::register(cx, "ai.restartAgent", RestartAgent);
-    keymap::register(cx, "ai.importAgentSession", ImportAgentSession);
     keymap::register(cx, "ai.openAgentCliInTerminal", OpenAgentCliInTerminal);
     keymap::register(cx, "ai.showSessionChanges", ShowSessionChanges);
     keymap::register(cx, "ai.setProviderApiKey", SetProviderApiKey);
@@ -169,11 +165,6 @@ impl SessionView {
         }
     }
 
-    pub fn toggle_follow_agent(&mut self, cx: &mut Context<Self>) {
-        self.toggle_follow(cx);
-        notifications::info(cx, if self.following { "Following the agent" } else { "Stopped following the agent" });
-    }
-
     pub fn cycle_mode(&mut self, cx: &mut Context<Self>) {
         let next = self.transcript.modes.as_ref().filter(|modes| modes.available.len() > 1).and_then(|modes| {
             let index = modes.available.iter().position(|mode| mode.id == modes.current).map_or(0, |index| (index + 1) % modes.available.len());
@@ -199,7 +190,7 @@ impl SessionView {
             notifications::info(cx, format!("{} can't log out from Athas.", self.agent_name()));
             return;
         }
-        let connection = agent.connection.clone();
+        let Some(connection) = agent.connection.acp().cloned() else { return };
         cx.spawn(async move |_, cx| {
             let result = connection.logout().await;
             cx.update(|cx| match result {

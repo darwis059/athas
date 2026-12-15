@@ -21,7 +21,6 @@ pub const STARTING_POLL: Duration = Duration::from_secs(2);
 /// Pages of the website the web app links to; same-origin paths, since the app is served under
 /// `/app` on the website.
 pub mod pages {
-    pub const DASHBOARD: &str = "/dashboard";
     pub const ACCOUNT: &str = "/dashboard/settings/account";
     pub const BILLING: &str = "/dashboard/settings/billing";
     pub const INTEGRATIONS: &str = "/dashboard/settings/integrations";
@@ -145,7 +144,7 @@ fn string_or_none(value: Option<&Value>) -> Option<String> {
     value.and_then(Value::as_str).filter(|text| !text.is_empty()).map(String::from)
 }
 
-fn parse_user(value: Option<&Value>) -> Option<WebsiteUser> {
+pub(crate) fn parse_user(value: Option<&Value>) -> Option<WebsiteUser> {
     let user = value?.as_object()?;
     Some(WebsiteUser {
         id: user.get("id")?.as_f64().map(|id| id as i64)?,
@@ -225,7 +224,7 @@ impl<F: Fetch> WebsiteApi<F> {
         };
         let plan = if subscription.get("status").and_then(Value::as_str) == Some("pro") { Plan::Pro } else { Plan::Free };
         let cloud_editor = subscription.get("capabilities").and_then(|capabilities| capabilities.get("cloudEditor")) == Some(&Value::Bool(true));
-        Ok(WebsiteAccount::SignedIn { user, plan, cloud_editor, github_connected: cloud_editor && self.github_connected() })
+        Ok(WebsiteAccount::SignedIn { user, plan, cloud_editor, github_connected: self.github_connected() })
     }
 
     pub fn sign_out(&self) -> Result<(), WebsiteApiError> {
@@ -304,6 +303,10 @@ pub struct TokenSource {
 impl TokenSource {
     pub fn new(workspace_id: impl Into<String>) -> Self {
         Self { workspace_id: workspace_id.into(), latest: None }
+    }
+
+    pub fn from_session(session: WorkspaceSession) -> Self {
+        Self { workspace_id: session.workspace_id.clone(), latest: Some(session) }
     }
 
     pub fn session<F: Fetch>(&mut self, api: &WebsiteApi<F>) -> Result<WorkspaceSession, WebsiteApiError> {
@@ -443,7 +446,14 @@ impl<F: Fetch> CloudController<F> {
         if self.state.phase != Phase::Idle {
             return None;
         }
-        let workspace = self.api.list_workspaces().unwrap_or_default().into_iter().find(|workspace| is_open_workspace(Some(workspace)))?;
+        let workspaces = match self.api.list_workspaces() {
+            Ok(workspaces) => workspaces,
+            Err(error) => {
+                self.state.error = Some(error.message);
+                return None;
+            }
+        };
+        let workspace = workspaces.into_iter().find(|workspace| is_open_workspace(Some(workspace)))?;
         if self.state.phase != Phase::Idle {
             return None;
         }
@@ -567,17 +577,23 @@ impl<F: Fetch> CloudController<F> {
         if matches!(self.state.phase, Phase::Idle | Phase::Stopping) {
             return;
         }
-        self.generation += 1;
+        let previous_phase = self.state.phase;
         let Some(workspace) = self.state.workspace.clone() else {
+            self.generation += 1;
             self.update(Some(Phase::Idle), None, Some(None));
             return;
         };
         self.update(Some(Phase::Stopping), None, Some(None));
-        let (stopped, error) = match self.api.stop_workspace(&workspace.id) {
-            Ok(stopped) => (Some(stopped), None),
-            Err(error) => (None, Some(if error.message.is_empty() { "The cloud workspace could not be stopped.".into() } else { error.message })),
-        };
-        self.update(Some(Phase::Idle), Some(Some(stopped.unwrap_or(workspace))), Some(error));
+        match self.api.stop_workspace(&workspace.id) {
+            Ok(stopped) => {
+                self.generation += 1;
+                self.update(Some(Phase::Idle), Some(Some(stopped)), Some(None));
+            }
+            Err(error) => {
+                let message = if error.message.is_empty() { "The cloud workspace could not be stopped.".into() } else { error.message };
+                self.update(Some(previous_phase), None, Some(Some(message)));
+            }
+        }
     }
 }
 
@@ -607,7 +623,6 @@ pub fn account_menu_rows(account: Option<&WebsiteAccount>, phase: Phase) -> Vec<
             let plan = if *plan == Plan::Pro { "Pro" } else { "Free" };
             rows.push(AccountRow::Header { name: user.name.clone().unwrap_or_else(|| user.email.clone()), email: user.email.clone(), plan });
             groups.push(vec![
-                item("dashboard", "Dashboard"),
                 item("account", "Account"),
                 AccountRow::Item { id: "billing", label: "Plan & Billing".into(), trailing: Some(plan), disabled: false },
                 item("integrations", if *github_connected { "Integrations" } else { "Connect GitHub" }),
@@ -676,7 +691,7 @@ mod tests {
         assert_eq!(
             labels(&account_menu_rows(Some(&account), Phase::Stopping)),
             [
-                "[Me Pro]", "--", "Open GitHub Repository", "Stop Cloud Workspace -", "--", "Dashboard", "Account", "Plan & Billing (Pro)", "Connect GitHub", "--", "Settings",
+                "[Me Pro]", "--", "Open GitHub Repository", "Stop Cloud Workspace -", "--", "Account", "Plan & Billing (Pro)", "Connect GitHub", "--", "Settings",
                 "Documentation", "Community", "Keyboard Shortcuts", "--", "Sign Out"
             ]
         );
@@ -748,9 +763,10 @@ mod tests {
 
         let script = Script::default()
             .answer("/api/auth/me", 200, json!({ "user": { "id": 7, "email": "a@b.c" } }))
-            .answer("/api/auth/subscription", 200, json!({ "status": "free" }));
+            .answer("/api/auth/subscription", 200, json!({ "status": "free" }))
+            .answer("/api/integrations/github", 200, json!({ "connected": true }));
         let WebsiteAccount::SignedIn { plan, cloud_editor, github_connected, .. } = WebsiteApi::new(&script).account().unwrap() else { panic!() };
-        assert_eq!((plan, cloud_editor, github_connected), (Plan::Free, false, false));
+        assert_eq!((plan, cloud_editor, github_connected), (Plan::Free, false, true));
     }
 
     #[test]
@@ -864,6 +880,26 @@ mod tests {
         let mut controller = CloudController::new(WebsiteApi::new(&script));
         assert!(futures::executor::block_on(controller.resume(|_| now())).is_none());
         assert_eq!(controller.state(), &CloudState::default());
+    }
+
+    #[test]
+    fn failed_stop_keeps_the_session_available_for_retry() {
+        let script = Script::default()
+            .answer("/api/cloud-workspaces", 200, json!({ "workspaces": [workspace("running")] }))
+            .answer("/api/cloud-workspaces/0f8fad5b-d9cb-469f-a165-70867728950e/token", 200, session("2026-11-13T15:49:00.000Z"))
+            .answer("/api/cloud-workspaces/0f8fad5b-d9cb-469f-a165-70867728950e/stop", 503, json!({ "error": "Try again" }))
+            .answer("/api/cloud-workspaces/0f8fad5b-d9cb-469f-a165-70867728950e/stop", 200, json!({ "workspace": workspace("stopped") }));
+        let mut controller = CloudController::new(WebsiteApi::new(&script));
+        let ready = futures::executor::block_on(controller.resume(|_| now())).unwrap();
+        let mut tokens = TokenSource::from_session(ready.session.clone());
+        assert_eq!(tokens.session(&controller.api).unwrap(), ready.session);
+        controller.connected(controller.generation());
+        controller.stop();
+        assert_eq!(controller.state().phase, Phase::Connected);
+        assert_eq!(controller.state().error.as_deref(), Some("Try again"));
+        controller.stop();
+        assert_eq!(controller.state().phase, Phase::Idle);
+        assert!(controller.state().error.is_none());
     }
 
     #[test]

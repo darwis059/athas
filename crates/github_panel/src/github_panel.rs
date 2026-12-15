@@ -9,7 +9,6 @@ pub mod auth;
 mod section_panel;
 mod create_view;
 mod delivery_view;
-mod diff;
 pub mod draft;
 pub mod copilot;
 pub mod gh;
@@ -754,13 +753,13 @@ impl GitHubPanel {
         .detach();
     }
 
-    /// Folds a section open or shut; sections open independently, one under the other.
-    pub(crate) fn toggle_section(&mut self, section: Section, cx: &mut Context<Self>) {
-        if self.open_sections.remove(&section) {
-            cx.notify();
+    /// Shows one of the list's tabs. Only the tab in front is loaded and kept fresh: the
+    /// sections the footer opens keep theirs, as they are a column of their own.
+    pub(crate) fn show_list_section(&mut self, section: Section, cx: &mut Context<Self>) {
+        if self.section == section && self.open_sections.contains(&section) {
             return;
         }
-        self.open_sections.insert(section);
+        self.open_sections.retain(|open| open.in_footer());
         self.show_section(section, cx);
     }
 
@@ -978,7 +977,7 @@ pub fn open_resource(kind: &str, id: &str, root: PathBuf, window: &mut Window, c
         // `123/files` and `123/checks` open a pull request on that tab, as Athas's "Changes" link does.
         "github-pr" => {
             let tab = id.split_once('/').map(|(_, tab)| tab.to_string());
-            cx.new(|cx| pr_view::PullRequestView::new(root, number, tab.as_deref(), window, cx)).into()
+            cx.new(|cx| pr_view::PullRequestView::new(root, number, tab.as_deref(), cx)).into()
         }
         "github-issue" => cx.new(|cx| issue_view::IssueView::new(root, number, window, cx)).into(),
         "github-run" => cx.new(|cx| run_view::RunView::new(root, number, window, cx)).into(),

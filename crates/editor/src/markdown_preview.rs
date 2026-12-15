@@ -219,6 +219,41 @@ pub struct MarkdownPreview {
     /// against those blocks -- the one that moved focus out of a field and committed it -- is
     /// carried over the write before it is used.
     shift: Option<(usize, isize)>,
+    /// Where each block sat on the page the last time it was drawn: what lets a long document
+    /// draw the blocks around the viewport and leave the rest as the space they took.
+    geometry: Rc<std::cell::RefCell<Geometry>>,
+}
+
+/// The page as it was last laid out, so the next frame can tell what is on screen without
+/// building it. It is dropped whenever the page would lay out differently -- the document
+/// changed, a section folded, the window is a different width -- and the frame after that
+/// measures everything again.
+#[derive(Default)]
+pub(crate) struct Geometry {
+    /// The page's width when the rows were measured.
+    width: f32,
+    /// Each block's top and height on the page, for the blocks that have been drawn.
+    rows: Vec<Option<(f32, f32)>>,
+}
+
+impl Geometry {
+    /// Forgets what was measured: the page is about to lay out differently.
+    fn clear(&mut self, blocks: usize) {
+        self.width = 0.;
+        self.rows.clear();
+        self.rows.resize(blocks, None);
+    }
+
+    fn note(&mut self, index: usize, width: f32, top: f32, height: f32) {
+        if (self.width - width).abs() > 0.5 {
+            let blocks = self.rows.len();
+            self.clear(blocks);
+            self.width = width;
+        }
+        if let Some(slot) = self.rows.get_mut(index) {
+            *slot = Some((top, height));
+        }
+    }
 }
 
 /// Find in the preview (`SearchPopover` over `markdown-preview.tsx`): matches of the query in the
@@ -229,7 +264,27 @@ struct PreviewFind {
     _subscription: Subscription,
 }
 
+impl gpui::EventEmitter<MarkdownEdited> for MarkdownPreview {}
+
+pub struct MarkdownEdited;
+
 impl MarkdownPreview {
+    pub fn page_column() -> gpui::Div {
+        div().flex().flex_col().max_w(px(markdown::PAGE_WIDTH)).pl(px(BLOCK_GUTTER)).pr(metrics::space_2xl())
+    }
+
+    /// A library owns the Markdown and decides when to persist it. The editor owns only the draft.
+    pub fn embedded(text: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let editor = cx.new(|cx| Editor::embedded_markdown(text, window, cx));
+        Self::new(editor, cx)
+    }
+
+    pub fn finish_edit(&mut self, cx: &mut Context<Self>) -> String {
+        self.commit_edit(cx);
+        self.editor.read(cx).text()
+    }
+
+
     /// A preview of `editor`'s buffer that follows its edits.
     pub fn new(editor: Entity<Editor>, cx: &mut Context<Self>) -> Self {
         cx.observe(&editor, |_, _, cx| cx.notify()).detach();
@@ -248,6 +303,7 @@ impl MarkdownPreview {
             caret: None,
             read_only: false,
             shift: None,
+            geometry: Rc::default(),
         }
     }
 
@@ -373,6 +429,7 @@ impl MarkdownPreview {
             return blocks.clone();
         }
         let blocks = Arc::new(markdown::parse(&editor.text()));
+        self.geometry.borrow_mut().clear(blocks.len());
         self.cache = Some((version, blocks.clone()));
         blocks
     }
@@ -409,6 +466,7 @@ impl MarkdownPreview {
             });
         });
         self.cache = None;
+        cx.emit(MarkdownEdited);
         cx.notify();
     }
 
@@ -467,6 +525,7 @@ impl MarkdownPreview {
                     window.focus(&this.focus_handle, cx);
                 }
                 markdown::FieldEvent::Changed => {
+                    cx.emit(MarkdownEdited);
                     this.relook(window, cx);
                     cx.notify();
                 }
@@ -579,6 +638,17 @@ impl MarkdownPreview {
             return;
         }
         match keys.key.as_str() {
+            "0" | "1" | "2" | "3" | "4" | "5" | "6" if command && keys.modifiers.alt && !text.contains('\n') => {
+                cx.stop_propagation();
+                let level = keys.key.parse::<usize>().unwrap_or(0);
+                if let Some(edit) = &mut self.editing {
+                    let marker = "#".repeat(level);
+                    edit.prefix = if level == 0 || prefix.trim_end() == marker { String::new() } else { format!("{marker} ") };
+                }
+                self.relook(window, cx);
+                cx.emit(MarkdownEdited);
+                cx.notify();
+            }
             // Enter inside a list carries the list on: the line after opens with the marker this
             // one was written with, numbered on from it. An item left empty ends the list
             // instead -- the second Enter is how a list is got out of.
@@ -587,7 +657,7 @@ impl MarkdownPreview {
                 let (next, empty) = marker.unwrap();
                 if !empty {
                     let mut whole = text.clone();
-                    whole.insert_str(caret.start, &format!("\n{next}"));
+                    whole.replace_range(caret.clone(), &format!("\n{next}"));
                     let at = caret.start + 1 + next.len();
                     set_field_text(&field, whole, at, window, cx);
                 } else {
@@ -621,6 +691,15 @@ impl MarkdownPreview {
                 if let Some(at) = next_cell(&text, caret.start, keys.modifiers.shift) {
                     set_field_text(&field, text.clone(), at, window, cx);
                 }
+            }
+            "tab" if !command && !keys.modifiers.alt && !caret.is_empty() && (marker.is_some() || text.trim_start().starts_with("```")) => {
+                cx.stop_propagation();
+                let (range, replacement) = shift_lines(&text, caret, keys.modifiers.shift);
+                let selected = range.start..range.start + replacement.len();
+                field.read(cx).area().clone().update(cx, |area, cx| {
+                    area.replace_range(range, &replacement, cx);
+                    area.select_range(selected, cx);
+                });
             }
             // Tab inside a fence is two spaces, as it is in the editor.
             "tab" if !command && !keys.modifiers.alt && text.trim_start().starts_with("```") => {
@@ -780,6 +859,9 @@ impl MarkdownPreview {
     /// gives back the image's Markdown. `None` where there is no disk to write to.
     #[cfg(not(target_arch = "wasm32"))]
     fn write_image(&self, image: &gpui::Image, cx: &App) -> Option<String> {
+        if self.editor.read(cx).is_untitled() {
+            return None;
+        }
         let path = self.editor.read(cx).path().to_path_buf();
         let (dir, stem) = (path.parent()?, path.file_stem()?.to_string_lossy().to_string());
         let folder = dir.join(format!("{stem}.assets"));
@@ -1131,6 +1213,7 @@ impl MarkdownPreview {
                         if !this.folded.remove(&start) {
                             this.folded.insert(start);
                         }
+                        this.forget_geometry();
                         cx.notify();
                     }))
             }))
@@ -1164,7 +1247,15 @@ impl MarkdownPreview {
                 .map(|block| block.source.start)
                 .collect(),
         };
+        self.forget_geometry();
         cx.notify();
+    }
+
+    /// The page will lay out differently from the last frame, so what was measured of it is of
+    /// no use: every block is drawn again, and measured again, on the next frame.
+    fn forget_geometry(&self) {
+        let blocks = self.geometry.borrow().rows.len();
+        self.geometry.borrow_mut().clear(blocks);
     }
 
     /// What can be done to a block: what it is, a copy of it, where it sits, and taking it away.
@@ -1321,6 +1412,23 @@ impl Render for MarkdownPreview {
         let find_bar = self.render_find_bar(total, current, &query, cx).map(IntoElement::into_any_element);
         let mut edit_field = edit_field;
         let gap = px(14. * markdown::PREVIEW_FLOW);
+        // What the page is showing, in its own coordinates, with a viewport of slack above and
+        // below so scrolling runs into blocks that are already drawn. A block measured outside
+        // it is left as the space it took: a long document is thousands of blocks, and building
+        // every one of them on every frame is what made a README too heavy to scroll.
+        let scroll_top = -f32::from(self.scroll.offset().y);
+        let viewport = self.scroll.bounds();
+        let viewport_top = f32::from(viewport.top());
+        let viewport_height = f32::from(viewport.size.height).max(1.);
+        let window_top = scroll_top - viewport_height;
+        let window_bottom = scroll_top + viewport_height * 2.;
+        {
+            let mut geometry = self.geometry.borrow_mut();
+            if geometry.rows.len() != blocks.len() {
+                geometry.clear(blocks.len());
+            }
+        }
+        let measured = |index: usize| self.geometry.borrow().rows.get(index).copied().flatten();
         let rows: Vec<(Option<u8>, usize, AnyElement)> = blocks
             .iter()
             .enumerate()
@@ -1336,12 +1444,30 @@ impl Render for MarkdownPreview {
                 {
                     return (level, start, field);
                 }
-                let element = renderer.block(block, cx);
-                let handles = editable.then(|| self.render_block_handles(index, block.source.clone(), level.map(|_| start), cx));
-                if reveal != Some(index) && handles.is_none() {
-                    return (level, start, element);
+                // A heading left out is still a heading: the fold below it hangs off the row's
+                // level and where it starts, not off the element. The block being revealed is
+                // drawn wherever it is, because the scroll to it is measured from the row.
+                if reveal != Some(index)
+                    && let Some((top, height)) = measured(index)
+                    && (top + height < window_top || top > window_bottom)
+                {
+                    return (level, start, div().h(px(height)).into_any_element());
                 }
+                let element = renderer.block(block, cx);
                 let bounds = reveal_bounds.clone();
+                let geometry = self.geometry.clone();
+                // Each drawn row says where it sat and how tall it was, so the next frame knows
+                // what it can leave out.
+                let measure = gpui::canvas(
+                    move |area, _, _| {
+                        let top = f32::from(area.origin.y) - viewport_top + scroll_top;
+                        geometry.borrow_mut().note(index, f32::from(area.size.width), top, f32::from(area.size.height));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full();
+                let handles = editable.then(|| self.render_block_handles(index, block.source.clone(), level.map(|_| start), cx));
                 let dropped = block.source.clone();
                 // The gutter is part of the row, reaching back into the page's left padding, so
                 // the pointer never leaves the block on its way to the handles.
@@ -1356,6 +1482,7 @@ impl Render for MarkdownPreview {
                     .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, _, cx| this.drop_paths(Some(dropped.clone()), paths, cx)))
                     .children(handles)
                     .child(div().flex_1().min_w_0().child(element))
+                    .child(measure)
                     .when(reveal == Some(index), |this| {
                         this.child(gpui::canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {}).absolute().size_full())
                     })
@@ -1370,14 +1497,9 @@ impl Render for MarkdownPreview {
         let folded = if query.is_empty() { self.folded.clone() } else { HashSet::new() };
         let mut rows = rows.into_iter().peekable();
         let gathered = fold_headings(&mut rows, 0, &folded, gap, window, cx);
-        let page = div()
-            .flex()
-            .flex_col()
+        let page = Self::page_column()
             .gap(gap)
-            .max_w(px(markdown::PAGE_WIDTH))
             .min_h_full()
-            .pl(px(BLOCK_GUTTER))
-            .pr(px(24.))
             .py(px(20.))
             .children(gathered)
             // A block opened past the last one (an empty document, a new paragraph) draws there.
@@ -1410,6 +1532,20 @@ impl Render for MarkdownPreview {
             .relative()
             .size_full()
             .key_context("MarkdownPreview")
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if key.key == "z" && (key.modifiers.platform || key.modifiers.control) && !key.modifiers.alt && this.find.is_none() && this.editable(cx) {
+                    cx.stop_propagation();
+                    this.commit_edit(cx);
+                    this.editor.update(cx, |editor, cx| editor.update_document(cx, |doc| {
+                        if key.modifiers.shift { doc.redo(); } else { doc.undo(); }
+                    }));
+                    this.cache = None;
+                    this.folded.clear();
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+            }))
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &crate::Find, window, cx| this.open_find(window, cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -1576,11 +1712,7 @@ fn image_extension(format: gpui::ImageFormat) -> &'static str {
 fn image_or_link(path: &Path, base: &Path) -> String {
     let shown = path.file_stem().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
     let target = path.strip_prefix(base).unwrap_or(path).to_string_lossy().replace(' ', "%20");
-    let image = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "avif" | "bmp"));
-    match image {
+    match ui::image_kinds::is_image(path) {
         true => format!("![{shown}]({target})"),
         false => format!("[{shown}]({target})"),
     }
@@ -1638,6 +1770,25 @@ fn next_cell(text: &str, at: usize, back: bool) -> Option<usize> {
         true => text[..text[..at].rfind('|')?].rfind('|')? + 1,
     };
     Some(start + usize::from(text[start..].starts_with(' ')))
+}
+
+fn shift_lines(text: &str, selection: Range<usize>, outdent: bool) -> (Range<usize>, String) {
+    let start = line_at(text, selection.start).start;
+    let end = if selection.end > start && text[..selection.end].ends_with('\n') {
+        selection.end - 1
+    } else {
+        line_at(text, selection.end).end
+    };
+    let replacement = text[start..end].split('\n').map(|line| {
+        if line.starts_with("```") {
+            line.to_owned()
+        } else if outdent {
+            line.strip_prefix("  ").or_else(|| line.strip_prefix([' ', '\t'])).unwrap_or(line).to_owned()
+        } else {
+            format!("  {line}")
+        }
+    }).collect::<Vec<_>>().join("\n");
+    (start..end, replacement)
 }
 
 /// The line `at` falls on, without its newline.
@@ -1909,6 +2060,16 @@ mod tests {
         let second = items[1].check_source.clone().unwrap();
         assert_eq!(task_box(text, second, false), Some((13..16, "[ ]")));
         assert_eq!(task_box(text, 100..200, true), None, "a stale range writes nothing");
+    }
+
+    #[test]
+    fn shift_only_selected_lines_and_preserve_fences() {
+        let text = "- bir\n- üç\n- son";
+        let (range, shifted) = shift_lines(text, 1..text.find("- son").unwrap(), false);
+        assert_eq!(&text[range], "- bir\n- üç");
+        assert_eq!(shifted, "  - bir\n  - üç");
+        assert_eq!(shift_lines(&shifted, 0..shifted.len(), true).1, "- bir\n- üç");
+        assert_eq!(shift_lines("```\na\n```", 0..9, false).1, "```\n  a\n```");
     }
 
     #[test]
